@@ -39,12 +39,7 @@ DATA_INFOS = {
         "phase2_vars": data_info_srs["phase2_vars"],
         "phase1_vars": data_info_srs["phase1_vars"]
     },
-    "wrs": {
-        "cat_vars": data_info_srs["cat_vars"],
-        "num_vars": data_info_srs["num_vars"] + ["wrs"],
-        "phase2_vars": data_info_srs["phase2_vars"],
-        "phase1_vars": data_info_srs["phase1_vars"]
-    },
+    "wrs": data_info_srs,
     "sfs": {
         "cat_vars": data_info_srs["cat_vars"],
         "num_vars": data_info_srs["num_vars"] + ["score"],
@@ -103,7 +98,7 @@ def setup_env(output_subfolder):
     sim_root = Path("./simulations")
     data_root = Path("./data")
 
-    save_dir = sim_root / output_subfolder / "sicg"
+    save_dir = sim_root / output_subfolder / "sicg_bootstrap"
     save_dir.mkdir(parents=True, exist_ok=True)
 
     return data_root, save_dir
@@ -135,11 +130,6 @@ def main():
     data_root, save_dir = setup_env(output_dir)
     print(f"[{args.profile.upper()}] Save directory ready: {save_dir}")
 
-    import time
-    import csv
-
-    timing_data = []
-
     start_idx = 1
     end_idx = 501
     task_id = 1
@@ -157,7 +147,6 @@ def main():
         print(f"SLURM Array Mode: Task ID {task_id}, processing indices {start_idx} to {end_idx - 1}")
 
     for i in range(start_idx, end_idx):
-        start_time = time.time()
         digit = str(i).zfill(4)
 
         file_path = data_root / "Sample" / data_folder / f"{digit}.csv"
@@ -167,22 +156,16 @@ def main():
             print(f"Warning: File missing: {file_path}, skipping...")
             continue
 
+        if save_path.exists():
+            continue
+
         print(f"Processing: {file_path} -> {save_path}")
 
         sicg_mod = SICG(base_config, data_info)
         sicg_mod.fit(str(file_path))
-        sicg_mod.impute(save_path=str(save_path))
-
-        end_time = time.time()
-        iteration_time = end_time - start_time
-        timing_data.append([i, iteration_time])
-
-    os.makedirs("./simulations/time", exist_ok=True)
-    csv_file_path = f"./simulations/time/sicg_{args.profile}_iteration_times_task_{task_id}.csv"
-    with open(csv_file_path, mode='w', newline='') as file:
-        writer = csv.writer(file)
-        writer.writerow(["Iteration", "Time_Seconds"])
-        writer.writerows(timing_data)
+        temporary_path = save_path.with_suffix(".parquet.tmp")
+        sicg_mod.impute(save_path=str(temporary_path))
+        temporary_path.replace(save_path)
 
 if __name__ == "__main__":
     main()

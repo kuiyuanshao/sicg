@@ -1,16 +1,21 @@
 source("../../R/ablation_analysis.R")
 
 bm_methods       <- c("None", "Bootstrap", "MC-Dropout", "SWAG")
-surv_method_map  <- c(UNPACK = "None", BOOTSTRAP = "Bootstrap", DROPOUT = "MC-Dropout", SWAG = "SWAG")
+surv_method_map  <- c(PACK_SINGLE = "None", PACK = "Bootstrap", DROPOUT = "MC-Dropout", SWAG = "SWAG")
 nutri_method_map <- c(NONE = "None", BOOTSTRAP = "Bootstrap", DROPOUT = "MC-Dropout", SWAG = "SWAG")
 bm_models        <- c("Cox", "SBP (Gaussian)", "HTN (Binomial)")
 
+surv_true_dir  <- Sys.getenv("SICG_SURV_TRUE_DIR",  "../survival/data/True")
+nutri_true_dir <- Sys.getenv("SICG_NUTRI_TRUE_DIR", "../nutrition/data/True")
+for (d in c(surv_true_dir, nutri_true_dir)) if (!dir.exists(d)) stop("Full data folder not found: ", d)
+
+# Interactions are kept apart: their variances are on a very different scale.
 surv_var_class <- c(
   "HbA1c" = "continuous", "rs4506565 1" = "categorical", "rs4506565 2" = "categorical",
   "Age" = "observed", "eGFR" = "continuous", "Insulin" = "continuous", "BMI" = "continuous",
   "Sex TRUE" = "observed", "Insurance TRUE" = "observed",
   "Race AFR" = "observed", "Race AMR" = "observed", "Race SAS" = "observed", "Race EAS" = "observed",
-  "Smoke 2" = "categorical", "Smoke 3" = "categorical", "Age:Insulin" = "continuous"
+  "Smoke 2" = "categorical", "Smoke 3" = "categorical", "Age:Insulin" = "interaction"
 )
 
 nutri_vars_vec <- c("Intercept", "ln_na_true", "c_age", "c_bmi", "high_chol",
@@ -19,7 +24,7 @@ nutri_var_class <- c(
   "Intercept" = "observed", "ln_na_true" = "continuous", "c_age" = "observed",
   "c_bmi" = "observed", "high_chol" = "observed", "usborn" = "observed",
   "female" = "observed", "bkg_pr" = "observed", "bkg_o" = "observed",
-  "ln_na_true:c_age" = "continuous"
+  "ln_na_true:c_age" = "interaction"
 )
 
 bm_path <- function(kind, ext, sim_dir = "./simulations") {
@@ -32,7 +37,7 @@ f_htn_bm <- as.formula("hypertension ~ ln_na_true * c_age + c_bmi + high_chol + 
 
 retrieve_bm_nutri <- function(method_dir,
                               sim_dir  = "./simulations/NUTRI",
-                              true_dir = "../nutrition/data/True",
+                              true_dir = nutri_true_dir,
                               n_rep    = 500) {
   res_sbp <- res_htn <- NULL
 
@@ -72,16 +77,10 @@ retrieve_bm_nutri <- function(method_dir,
 }
 
 retrieve_bm_surv <- function(method,
-                             overwrite = FALSE,
                              sim_dir   = "./simulations",
-                             true_dir  = "../survival/data/True",
+                             true_dir  = surv_true_dir,
                              n_rep     = 500) {
   out_file <- bm_path(paste0("SURV_", toupper(method)), "RData")
-  if (!overwrite && file.exists(out_file)) {
-    cat(sprintf("[skip] surv B %s (cached %s)\n", method, out_file))
-    e <- new.env(); load(out_file, envir = e); return(e$resultBm)
-  }
-
   resultBm <- NULL
   for (i in seq_len(n_rep)) {
     digit <- str_pad(i, 4, pad = "0")
@@ -126,26 +125,29 @@ tidy_bm_long <- function(bm_df, model_label, method_map, var_class, vars_vec) {
 
 
 cat("\n=== surv Cox B_m: recomputing from simulations/<METHOD> ===\n")
-surv_methods <- c("UNPACK", "BOOTSTRAP", "DROPOUT", "SWAG")
-combined_resultBm <- `rownames<-`(do.call(rbind, lapply(surv_methods, retrieve_bm_surv)), NULL)
+surv_methods <- names(surv_method_map)
+combined_resultBm <- do.call(rbind, lapply(surv_methods, retrieve_bm_surv))
 surv_long <- tidy_bm_long(combined_resultBm, "Cox",
                           surv_method_map, surv_var_class, ablation_vars_vec)
 
 cat("\n=== nutri SBP / HTN B_m: retrieving from simulations/NUTRI ===\n")
-nutri_dirs <- c("NONE", "BOOTSTRAP", "DROPOUT", "SWAG")
+nutri_dirs <- names(nutri_method_map)
 nutri_bm   <- lapply(nutri_dirs, retrieve_bm_nutri)
 
-combined_bm_SBP <- `rownames<-`(do.call(rbind, lapply(nutri_bm, `[[`, "SBP")), NULL)
-combined_bm_HTN <- `rownames<-`(do.call(rbind, lapply(nutri_bm, `[[`, "HTN")), NULL)
-save(combined_bm_SBP, combined_bm_HTN, file = bm_path("NUTRI", "RData"))
+combined_bm_SBP <- do.call(rbind, lapply(nutri_bm, `[[`, "SBP"))
+combined_bm_HTN <- do.call(rbind, lapply(nutri_bm, `[[`, "HTN"))
+if (!is.null(combined_bm_SBP)) {
+  save(combined_bm_SBP, combined_bm_HTN, file = bm_path("NUTRI", "RData"))
+}
 
 sbp_long <- tidy_bm_long(combined_bm_SBP, "SBP (Gaussian)", nutri_method_map, nutri_var_class, nutri_vars_vec)
 htn_long <- tidy_bm_long(combined_bm_HTN, "HTN (Binomial)", nutri_method_map, nutri_var_class, nutri_vars_vec)
 
 bm_long <- bind_rows(surv_long, sbp_long, htn_long)
+if (!nrow(bm_long)) stop("No current survival or nutrition imputations with matching full data.")
 save(bm_long, file = bm_path("COMBINED", "RData"))
 
-imputed_long <- bm_long %>% filter(VarType %in% c("continuous", "categorical"))
+imputed_long <- bm_long %>% filter(VarType %in% c("continuous", "categorical", "interaction"))
 
 bm_summary <- imputed_long %>%
   group_by(Model, VarType, Method) %>%
@@ -156,7 +158,7 @@ bm_summary <- imputed_long %>%
             SD_Bm     = sd(Bm, na.rm = TRUE),
             .groups   = "drop") %>%
   group_by(Model, VarType) %>%
-  mutate(Ratio_vs_None = Mean_Bm / Mean_Bm[Method == "None"]) %>%
+  mutate(Ratio_vs_None = Median_Bm / Median_Bm[match("None", Method)]) %>%
   ungroup() %>%
   arrange(Model, VarType, Method)
 write.csv(bm_summary, bm_path("SUMMARY", "csv"), row.names = FALSE)
@@ -167,6 +169,9 @@ bm_by_cov <- imputed_long %>%
             Mean_Bm   = mean(Bm, na.rm = TRUE),
             Median_Bm = median(Bm, na.rm = TRUE),
             .groups   = "drop") %>%
+  group_by(Model, VarType, Covariate) %>%
+  mutate(Ratio_vs_None = Median_Bm / Median_Bm[match("None", Method)]) %>%
+  ungroup() %>%
   arrange(Model, VarType, Covariate, Method)
 write.csv(bm_by_cov, bm_path("BY_COVARIATE", "csv"), row.names = FALSE)
 
@@ -176,7 +181,7 @@ plot_bm_box <- function(d) {
     geom_hline(data = d %>% group_by(Model, VarType) %>%
                  summarise(ref = median(Bm[Method == "None"], na.rm = TRUE), .groups = "drop"),
                aes(yintercept = ref), lty = 2, color = "red", linewidth = 0.6) +
-    facet_wrap(~ Model + VarType, scales = "free_y", ncol = 2) +
+    facet_wrap(~ Model + VarType, scales = "free_y", ncol = 3) +
     scale_y_log10() +
     scale_fill_viridis_d(option = "cividis") +
     labs(x = NULL, y = expression(B[m] ~ "(between-imputation variance, log scale)")) +

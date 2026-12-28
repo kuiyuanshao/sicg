@@ -133,7 +133,7 @@ generateSamples <- function(data, proportion, seed, digit){
       data_inf_exactAlloc <- data
       infl <- dfbeta(lm(as.formula(paste0(model_formula, " + ",
                                          paste0(c(aux_vars[1], paste0(aux_vars[1], ":c_age")), collapse = " + "))),
-                       data = data))[, 2]
+                       data = data))[, aux_vars[1]]
       data_inf_exactAlloc$outcome_strata <- as.numeric(outcome)
       data_inf_exactAlloc$inf <- infl
       neyman_alloc <- exactAllocation(data_inf_exactAlloc, stratum_variable = "outcome_strata",

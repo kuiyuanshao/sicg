@@ -399,16 +399,20 @@ loadGenotypeInfo <- function(){
                               10, 6, 10, 11, 3))
   unique_chrs <- unique(rsids$chr)
   race <- c(unique(list_pop()$super_pop_code)[-1])
+  ldlink_token <- Sys.getenv("LDLINK_TOKEN")
+  if (!nzchar(ldlink_token)) {
+    stop("Set the LDLINK_TOKEN environment variable before querying LDlink.")
+  }
   retrieveFreq <- function(rsid, race){
     LDhap(snps = rsid,
           pop = race,
-          token = "979f246a6b57")
+          token = ldlink_token)
   }
   retrieveCorr <- function(rsids, chr, race){
     LDmatrix(snp = rsids$refsnp_id[rsids$chr == chr],
              pop = race, 
              r2d = "r2",
-             token = "979f246a6b57") 
+             token = ldlink_token) 
   }
   if (!file.exists("./data/params/genoFreq.RData")){
     genoFreq <- vector("list", 150)
@@ -450,7 +454,7 @@ loadGenotypeInfo <- function(){
     trait <- LDtrait(snps = rsids$refsnp_id,
                      pop = "ALL",
                      win_size = "1",
-                     token = "979f246a6b57")
+                     token = ldlink_token)
     trait <- trait %>%
       mutate(Beta_or_OR = str_extract(Beta_or_OR, pat)) %>%
       separate(Beta_or_OR, into = c("low", "high"), sep = "-", convert = TRUE) %>%

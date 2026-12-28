@@ -170,7 +170,7 @@ search_space = ps(
   colsample_bytree  = p_dbl(lower = 0.5, upper = 0.9)
 )
 
-tm <- system.time({
+if (!file.exists("mixgb_tuning_results.csv")) {
   tune_srs <- tune_mixgb(
     data = samp,
     data_info = data_info_srs,
@@ -178,32 +178,11 @@ tm <- system.time({
     log_path = "mixgb_tuning_results.csv",
     n_evals = 42, m = 5, folds = 3
   )
-})
-save(tm, file = "mixgb_tuning_time.RData")
-
-
-mixgb_tuning_results <- read.csv("mixgb_tuning_results.csv")
-mixgb_tuning_results <- mixgb_tuning_results %>%
-  rowwise() %>%
-  mutate(is_pareto = !any(
-    mixgb_tuning_results$acc_loss <= acc_loss & 
-      mixgb_tuning_results$dist_loss <= dist_loss & 
-      (mixgb_tuning_results$acc_loss < acc_loss | mixgb_tuning_results$dist_loss < dist_loss)
-  )) %>%
-  ungroup()
-
-pareto_front <- mixgb_tuning_results %>% filter(is_pareto == TRUE)
-vals <- apply(pareto_front[, search_space$ids()], 2, median)
-params <- list()
-for (i in 1:length(vals)){
-  if (search_space$storage_type[i] == "integer"){
-    params[[names(vals)[i]]] <- round(vals[i])
-    print(round(vals[i]))
-  }else{
-    params[[names(vals)[i]]] <- round(vals[i], 3)
-    print(round(vals[i], 3))
-  }
 }
+
+source("analysis.R")
+params <- as.list(mixgb_final)
+
 samp_srs_full <-  samp_srs_full %>%
   mutate(across(all_of(data_info_srs$cat_vars), as.factor),
          across(all_of(data_info_srs$num_vars), safe_numeric))

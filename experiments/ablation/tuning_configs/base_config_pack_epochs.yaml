@@ -1,17 +1,7 @@
-# PACK epochs search base. Holds PACK's tuned architecture/loss (= result
-# config_pack.yaml); the "pack_epochs" profile overrides only `epochs` with a
-# categorical search [2500..20000]. PACK was tuned for every param EXCEPT epochs.
-# mi_approx None -> Adam, single model (as in production).
 processing:
-  normalization: 'zscore'
   log: true
-  gmm:
-    max_components: 1
-    epsilon: 1.0e-06
 
 model:
-  residual_modeling: false
-  semi_supervised: false
   generator:
     noise_dim: 64
     hidden_dim: 256
@@ -26,8 +16,6 @@ model:
 sample:
   m: 5
   mi_approx: None
-  pmm: false
-  donors: 5
 
 train:
   epochs: 10000
@@ -47,9 +35,5 @@ train:
   loss:
     lambda_gp: 10
     loss_mse: 0
-    loss_ce: 0
-    loss_mml: 0
-    loss_info: 0
     tau: 0.2
-    hard_gumbel: false
     discriminator_steps: 1

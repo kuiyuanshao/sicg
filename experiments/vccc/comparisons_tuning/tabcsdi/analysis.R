@@ -1,16 +1,26 @@
 source("../../../../R/tuning_analysis.R")
 
-search_space <- c("lr", "channels", "nheads", "layers", "batch_size",
-                  "num_steps", "diffusion_embedding_dim", "featureemb")
-importance <- read.csv("tabcsdi_tuning_results_importance.csv")
+low_importance <- c("channels", "nheads", "layers", "num_steps", "diffusion_embedding_dim")
 
-vals <- pareto_medians("tabcsdi_tuning_results.csv", search_space, digits = 5)
-vals
-importance
+record_selection(
+  "tabcsdi",
+  cat_params  = c("batch_size", "featureemb", "channels", "nheads", "layers",
+                  "diffusion_embedding_dim"),
+  cont_params = c("lr", "num_steps"),
+  final = c(lr = 5e-4, batch_size = 128, featureemb = 7, channels = 128, nheads = 2, layers = 2,
+            num_steps = 60, diffusion_embedding_dim = 128),
+  note  = c(lr = "rounded",
+            setNames(rep("importance below 0.04, fixed in all settings", length(low_importance)),
+                     low_importance))
+)
 
-tabcsdi_epoch <- read_tuning("tabcsdi_epoch_tuning_results.csv")
+record_selection(
+  "tabcsdi_epoch",
+  cont_params = c("epochs"),
+  final = c(epochs = 3000),
+  note  = c(epochs = "reduced to limit computation; losses in this search are means over 20 imputations")
+)
 
 library(ggplot2)
-ggplot(tabcsdi_epoch) +
+ggplot(read_tuning("tabcsdi_epoch_tuning_results.csv")) +
   geom_line(aes(x = epochs, y = avg_ed))
-round(apply(tabcsdi_epoch[tabcsdi_epoch$is_pareto, "epochs", drop = FALSE], 2, median), 3)

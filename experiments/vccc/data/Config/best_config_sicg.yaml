@@ -1,41 +1,31 @@
-# SICG deployed best config (from the SICG ablation): pure UNPACK generator +
-# MC-Dropout MI approximation -- the measured-best combination (lowest bias/RMSE,
-# nominal coverage ~0.82). Architecture / epochs / lr were tuned on the experiments/survival
-# ablation and propagated to all three datasets; m raised to 20 to match the other
-# comparison methods (mice/mixgb/etc.).
+# Keep equal to the ablation's config_pack.yaml except m.
 processing:
-  normalization: 'zscore'
   log: true
-  gmm:
-    max_components: 1
-    epsilon: 1.0e-06
+  drop_constant_conditions: true
 
 model:
-  residual_modeling: false
-  semi_supervised: false
   generator:
     noise_dim: 64
-    hidden_dim: 512
+    hidden_dim: 256
     layers: 2
-    dropout: 0.5
+    dropout: 0.0
 
   discriminator:
-    hidden_dim: 512
+    hidden_dim: 256
     layers: 2
-    pack: 1
+    pack: 10
+    discriminator_dropout: 0.0
 
 sample:
   m: 20
-  mi_approx: "DROPOUT"
-  pmm: false
-  donors: 5
+  mi_approx: "BOOTSTRAP"
 
 train:
-  epochs: 2500
-  batch_size: 400
+  epochs: 10000
+  batch_size: 500
   Adam:
-    lr_g: 0.0004
-    lr_d: 0.0004
+    lr_g: 0.0002
+    lr_d: 0.0002
     betas_g: [0.5, 0.9]
     betas_d: [0.5, 0.9]
     weight_decay: 1.0e-06
@@ -48,9 +38,5 @@ train:
   loss:
     lambda_gp: 10
     loss_mse: 0
-    loss_ce: 0
-    loss_mml: 0
-    loss_info: 0
     tau: 0.2
-    hard_gumbel: false
     discriminator_steps: 3

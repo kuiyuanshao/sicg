@@ -2,6 +2,8 @@ import optuna
 import pandas as pd
 import numpy as np
 import copy
+from pathlib import Path
+from optuna.trial import TrialState
 from sklearn.model_selection import KFold, train_test_split
 import gc
 import torch
@@ -40,7 +42,6 @@ class BivariateTuner:
             self.train_idx, self.val_idx = train_test_split(indices, test_size=0.20, random_state=42)
             self.splits = [(self.train_idx, self.val_idx)]
             self.fold_histories = {}
-        self.trial_history = []
 
     def enforce_wgan_rules(self, config, p):
         if "pack" in p:
@@ -132,14 +133,24 @@ class BivariateTuner:
             masked_data = self.data.copy()
             masked_data.loc[val_idx, self.phase2_vars] = np.nan
 
+            model, out_of_memory = None, False
             with open(os.devnull, 'w') as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):
-                model = SICG(trial_config, self.data_info)
-                model.fit(provided_data=masked_data)
-                imputed_data = model.impute()
+                try:
+                    model = SICG(trial_config, self.data_info)
+                    model.fit(provided_data=masked_data)
+                    imputed_data = model.impute()
+                except torch.cuda.OutOfMemoryError:
+                    out_of_memory = True
 
             del model
             gc.collect()
             torch.cuda.empty_cache()
+
+            if out_of_memory:
+                optuna.logging.get_logger("optuna").info(
+                    f"Trial {trial.number} skipped: the networks do not fit in GPU memory."
+                )
+                raise optuna.exceptions.TrialPruned()
 
             true_val_data = self.data.iloc[val_idx]
             m_total, m_mse, m_ce, m_ed = [], [], [], []
@@ -163,6 +174,7 @@ class BivariateTuner:
             if self.n_splits > 1 and fold_idx < (self.n_splits - 1):
                 self.fold_histories[fold_idx]['acc'].append(current_fold_acc)
                 self.fold_histories[fold_idx]['dist'].append(current_fold_dist)
+                trial.set_user_attr(f'fold_{fold_idx}', [current_fold_acc, current_fold_dist])
 
                 if len(self.fold_histories[fold_idx]['acc']) >= max(10, int(self.n_trials * 0.25)):
                     threshold_acc = np.nanpercentile(self.fold_histories[fold_idx]['acc'], 75)
@@ -200,7 +212,7 @@ class BivariateTuner:
             'm_replicate_eds': str(m_specific_eds),
             **flat_params
         }
-        self.trial_history.append(history_record)
+        trial.set_user_attr('record', history_record)
         logger = optuna.logging.get_logger("optuna")
         logger.info(
             f"Trial {trial.number} Summary -> "
@@ -211,28 +223,42 @@ class BivariateTuner:
     def tune(self, n_trials=50, output_csv='optuna_tuning_results.csv'):
         print(f"Starting Bivariate Tuning for {n_trials} trials...")
         self.n_trials = n_trials
-        study = optuna.create_study(directions=['minimize', 'minimize'])
+        # Reruns resume from the .db file; delete it to start over.
+        study = optuna.create_study(
+            study_name='sicg',
+            storage=f"sqlite:///{Path(output_csv).with_suffix('.db').as_posix()}",
+            load_if_exists=True,
+            directions=['minimize', 'minimize'],
+        )
+        for trial in study.trials:
+            for fold_idx, history in self.fold_histories.items():
+                if f'fold_{fold_idx}' in trial.user_attrs:
+                    acc, dist = trial.user_attrs[f'fold_{fold_idx}']
+                    history['acc'].append(acc)
+                    history['dist'].append(dist)
+        n_done = sum(t.state == TrialState.PRUNED or 'record' in t.user_attrs for t in study.trials)
 
-        study.optimize(self.objective, n_trials=n_trials)
-        history_df = pd.DataFrame(self.trial_history)
+        if torch.cuda.is_available():
+            # Without a cap, Windows spills into system memory instead of raising the OOM that skips a setting.
+            free, total = torch.cuda.mem_get_info()
+            torch.cuda.set_per_process_memory_fraction(free / total)
+
+        study.optimize(self.objective, n_trials=max(0, n_trials - n_done))
+        history_df = pd.DataFrame([t.user_attrs['record'] for t in study.trials if 'record' in t.user_attrs])
         history_df.to_csv(output_csv, index=False)
         print(f"Tuning complete. Results saved to {output_csv}")
 
         try:
-            print("Calculating parameter importance for Data Loss...")
-            importance_dict = optuna.importance.get_param_importances(
-                study, target=lambda t: t.values[0]
-            )
+            print("Calculating parameter importance for both losses...")
+            # The losses differ in scale, so importances are computed separately and averaged.
+            importance_df = pd.DataFrame({
+                'importance_data': optuna.importance.get_param_importances(study, target=lambda t: t.values[0]),
+                'importance_dist': optuna.importance.get_param_importances(study, target=lambda t: t.values[1]),
+            })
+            importance_df.insert(0, 'importance', importance_df.mean(axis=1))
+            importance_df = importance_df.sort_values('importance', ascending=False)
             importance_csv = output_csv.replace('.csv', '_importance.csv')
-            pd.Series(importance_dict, name='importance').to_csv(importance_csv, index_label='parameter')
+            importance_df.to_csv(importance_csv, index_label='parameter')
             print(f"Parameter importance successfully saved to {importance_csv}")
         except Exception as e:
             print(f"[Warning] Could not calculate parameter importance. Error: {e}")
-
-
-
-
-
-
-
-

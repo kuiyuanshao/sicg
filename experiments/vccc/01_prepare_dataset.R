@@ -118,7 +118,6 @@ cat("Correlation (VL_v vs CD4_1Y_v):", cor_1y, "\n")
 demo_final$RISK2[demo_final$RISK2 == ""] <- "Not Specified"
 demo_final <- demo_final %>%
   mutate(
-    # Sentinel for missing: -1 (age) and 0 (year) are out-of-range flags
     AGE_AT_DEATH = ifelse(is.na(AGE_AT_DEATH), -1, AGE_AT_DEATH),
     YEAR_OF_DEATH = ifelse(is.na(YEAR_OF_DEATH), 0, YEAR_OF_DEATH)
   )
@@ -127,8 +126,8 @@ categorize_diagnosis <- function(diag_string) {
   safe_string <- str_replace_all(diag_string, "(?i)H/O TUBERCULOSIS|HX OF TUBERCULOSIS", "HX_TB_RECORDED")
   safe_string <- str_replace_all(safe_string, "(?i)H/O PCP|HX OF PCP", "HX_PCP_RECORDED")
 
-  # Order matters: AIDS-defining events are matched before generic non-ADE fallbacks
   case_when(
+    # Order matters: AIDS-defining diagnoses win when patterns overlap.
     is.na(safe_string) | safe_string == "" ~ NA_character_,
 
 
@@ -227,17 +226,18 @@ data_info_vccc <- list(
     "AGE_AT_DX_ONSET_v", "YEAR_OF_DX_ONSET_v", 
     "AGE_AT_DX_ONSET_nv", "YEAR_OF_DX_ONSET_nv", 
     "CD4_COUNT_BSL_v", "CD4_COUNT_1Y_v", "VL_COUNT_BSL_v", "VL_COUNT_BSL_nv", 
-    "CD4_COUNT_BSL_sqrt_v", "CD4_COUNT_1Y_sqrt_v", "VL_COUNT_BSL_LOG_v", "VL_COUNT_BSL_LOG_nv"
+    "CD4_COUNT_BSL_sqrt_v", "CD4_COUNT_1Y_sqrt_v", "VL_COUNT_BSL_LOG_v", "VL_COUNT_BSL_LOG_nv",
+    "TIME_v", "TIME_nv"
   ),
   phase2_vars = c(
     "AGE_AT_MED_START_v", "AGE_AT_MED_STOP_v", "GENERIC_ART_NAME_v", 
-    "AGE_AT_DX_ONSET_v", "DIAGNOSIS_v", "YEAR_OF_DX_ONSET_v", "ANY_OI_v", 
+    "AGE_AT_DX_ONSET_v", "DIAGNOSIS_v", "YEAR_OF_DX_ONSET_v", "ANY_OI_v", "TIME_v",
     "VL_COUNT_BSL_v", 
     "VL_COUNT_BSL_LOG_v"
   ),
   phase1_vars = c(
     "AGE_AT_MED_START_nv", "AGE_AT_MED_STOP_nv", "GENERIC_ART_NAME_nv", 
-    "AGE_AT_DX_ONSET_nv", "DIAGNOSIS_nv", "YEAR_OF_DX_ONSET_nv", "ANY_OI_nv", 
+    "AGE_AT_DX_ONSET_nv", "DIAGNOSIS_nv", "YEAR_OF_DX_ONSET_nv", "ANY_OI_nv", "TIME_nv",
     "VL_COUNT_BSL_nv", 
     "VL_COUNT_BSL_LOG_nv"
   )

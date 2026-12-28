@@ -177,7 +177,8 @@ search_space = ps(
   nodesize = p_int(lower = 1, upper = 20),
   sampsize_ratio = p_dbl(lower = 0.2, upper = 0.9)
 )
-tm <- system.time({
+
+if (!file.exists("rf_tuning_results.csv")) {
   tune_srs <- tune_rf(
     data = samp,
     data_info = data_info_srs,
@@ -185,33 +186,8 @@ tm <- system.time({
     log_path = "rf_tuning_results.csv",
     n_evals = 30, m = 5, folds = 3
   )
-})
-save(tm, file = "rf_tuning_time.RData")
-
-rf_tuning_results <- read.csv("rf_tuning_results.csv")
-rf_tuning_results <- rf_tuning_results %>%
-  rowwise() %>%
-  mutate(is_pareto = !any(
-    rf_tuning_results$acc_loss <= acc_loss & 
-      rf_tuning_results$dist_loss <= dist_loss & 
-      (rf_tuning_results$acc_loss < acc_loss | rf_tuning_results$dist_loss < dist_loss)
-  )) %>%
-  ungroup()
-
-pareto_front <- rf_tuning_results %>% filter(is_pareto == TRUE)
-vals <- apply(pareto_front[, search_space$ids()], 2, median)
-params <- list()
-for (i in 1:length(vals)){
-  if (search_space$storage_type[i] == "integer"){
-    params[[names(vals)[i]]] <- round(vals[i])
-    print(round(vals[i]))
-  }else{
-    params[[names(vals)[i]]] <- round(vals[i], 3)
-    print(round(vals[i], 3))
-  }
 }
 
-saveRDS(params, file = "../../data/Config/best_config_rf.rds")
+source("analysis.R")
 
-
-
+saveRDS(as.list(rf_final), file = "../../data/Config/best_config_rf.rds")

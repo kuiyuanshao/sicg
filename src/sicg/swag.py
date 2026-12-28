@@ -6,10 +6,6 @@ import math
 
 class SWAG(nn.Module):
     def __init__(self, base_model, max_num_models=20, var_clamp=1e-30):
-        """
-        Stochastic Weight Averaging-Gaussian (SWAG) implementation.
-        Captures the geometry of the posterior distribution using a Gaussian approximation.
-        """
         super(SWAG, self).__init__()
         self.base = copy.deepcopy(base_model)
         self.base.train()
@@ -26,9 +22,6 @@ class SWAG(nn.Module):
             self.params.append((name, safe_name, param))
 
     def collect_model(self, base_model):
-        """
-        Update running statistics (mean, squared mean, and covariance) with a new model snapshot.
-        """
         curr_params = dict(base_model.named_parameters())
         n = self.n_models.item()
         for name, safe_name, _ in self.params:
@@ -52,11 +45,10 @@ class SWAG(nn.Module):
             setattr(self, f"{safe_name}_cov_mat_sqrt", cov_mat_sqrt)
         self.n_models.add_(1)
 
-    def sample(self, scale=1, cov=True):
-        """
-        Sample parameters from the approximate Gaussian posterior.
-        """
+    def sample(self, scale=0.5, cov=True):
         scale_sqrt = scale ** 0.5
+        # One z2 for all parameters keeps the covariance between layers (Maddox et al., 2019).
+        z2 = None
         for name, safe_name, base_param in self.params:
             mean = getattr(self, f"{safe_name}_mean")
             sq_mean = getattr(self, f"{safe_name}_sq_mean")
@@ -67,9 +59,10 @@ class SWAG(nn.Module):
 
             if cov and cov_mat_sqrt.size(0) > 0:
                 K = cov_mat_sqrt.size(0)
-                z2 = torch.randn(K, 1, device=mean.device)
+                if z2 is None:
+                    z2 = torch.randn(K, 1, device=mean.device)
                 cov_sample = cov_mat_sqrt.t().matmul(z2).view_as(mean)
-                cov_sample /= (self.max_num_models - 1) ** 0.5
+                cov_sample /= max(K - 1, 1) ** 0.5
                 rand_sample = var_sample + cov_sample
             else:
                 rand_sample = var_sample

@@ -1,14 +1,8 @@
-# Data Processing Hyperparameters
 processing:
-  normalization: 'zscore'
-  log: false
-  gmm:
-    max_components: 1
-    epsilon: 1.0e-06
+  log: true
+  drop_constant_conditions: true
 
 model:
-  residual_modeling: false
-  semi_supervised: false
   generator:
     noise_dim: 64
     hidden_dim: 256
@@ -19,15 +13,14 @@ model:
     hidden_dim: 256
     layers: 2
     pack: 1
+    discriminator_dropout: 0.0
 
 sample:
   m: 5
-  mi_approx: None
-  pmm: false
-  donors: 5
+  mi_approx: "BOOTSTRAP"
 
 train:
-  epochs: 5000
+  epochs: 10000
   batch_size: 500
   Adam:
     lr_g: 0.0002
@@ -44,9 +37,5 @@ train:
   loss:
     lambda_gp: 10
     loss_mse: 0
-    loss_ce: 0
-    loss_mml: 0
-    loss_info: 0
     tau: 0.2
-    hard_gumbel: false
     discriminator_steps: 1

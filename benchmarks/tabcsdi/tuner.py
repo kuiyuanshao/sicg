@@ -208,12 +208,16 @@ class BivariateTuner:
         print(f"Tuning complete. Results saved to {output_csv}")
 
         try:
-            print("Calculating parameter importance for Data Loss...")
-            importance_dict = optuna.importance.get_param_importances(
-                study, target=lambda t: t.values[0]
-            )
+            print("Calculating parameter importance for both losses...")
+            # The losses differ in scale, so importances are computed separately and averaged.
+            importance_df = pd.DataFrame({
+                'importance_data': optuna.importance.get_param_importances(study, target=lambda t: t.values[0]),
+                'importance_dist': optuna.importance.get_param_importances(study, target=lambda t: t.values[1]),
+            })
+            importance_df.insert(0, 'importance', importance_df.mean(axis=1))
+            importance_df = importance_df.sort_values('importance', ascending=False)
             importance_csv = output_csv.replace('.csv', '_importance.csv')
-            pd.Series(importance_dict, name='importance').to_csv(importance_csv, index_label='parameter')
+            importance_df.to_csv(importance_csv, index_label='parameter')
             print(f"Parameter importance successfully saved to {importance_csv}")
         except Exception as e:
             print(f"[Warning] Could not calculate parameter importance. Error: {e}")

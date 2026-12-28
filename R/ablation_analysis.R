@@ -89,7 +89,9 @@ boxplot_path <- function(study, sim_dir = "./simulations") {
 }
 
 
-analyze_tuning <- function(file_prefix, cat_params = c(), cont_params = c()) {
+analyze_tuning <- function(file_prefix, cat_params = c(), cont_params = c(), important = c(),
+                           start = c(), final = c(), fixed = c(), note = c(), batch_step = NULL,
+                           subset = NULL) {
   results_file    <- paste0(file_prefix, "_tuning_results.csv")
   importance_file <- paste0(file_prefix, "_tuning_results_importance.csv")
 
@@ -100,11 +102,18 @@ analyze_tuning <- function(file_prefix, cat_params = c(), cont_params = c()) {
       metric_2 = avg_ed,
       total_combined_loss = metric_1 + metric_2
     )
+  # Undo rounding to a multiple of pack: 498 is 500 with pack = 6.
+  if (!is.null(batch_step)) {
+    tuning_results$batch_size <- round(tuning_results$batch_size / batch_step) * batch_step
+  }
 
   importance <- read.csv(importance_file) %>%
+    mutate(parameter = trimws(parameter)) %>%
     arrange(desc(importance))
+  params <- importance$parameter
+  stopifnot(all(important %in% params), all(names(final) %in% params),
+            all(names(note) %in% c(params, names(fixed))))
 
-  ordered_params <- trimws(importance$parameter)
   tuning_results_clean <- tuning_results %>%
     rowwise() %>%
     mutate(is_pareto = !any(
@@ -114,43 +123,75 @@ analyze_tuning <- function(file_prefix, cat_params = c(), cont_params = c()) {
     )) %>%
     ungroup()
 
-  pareto_front <- tuning_results_clean %>% filter(is_pareto == TRUE)
+  pareto_front <- tuning_results_clean %>%
+    filter(is_pareto == TRUE) %>%
+    arrange(total_combined_loss)
 
-  min_m1 <- min(pareto_front$metric_1)
-  max_m1 <- max(pareto_front$metric_1)
-  min_m2 <- min(pareto_front$metric_2)
-  max_m2 <- max(pareto_front$metric_2)
+  value_of <- function(values, p) if (p %in% names(values)) values[[p]] else NA
 
-  tuning_results_clean <- tuning_results_clean %>%
-    mutate(
-      norm_m1 = (metric_1 - min_m1) / (max_m1 - min_m1 + 1e-9),
-      norm_m2 = (metric_2 - min_m2) / (max_m2 - min_m2 + 1e-9),
-      dist_to_utopia = sqrt((norm_m1 - 0)^2 + (norm_m2 - 0)^2)
-    )
-
-  top_models <- tuning_results_clean %>%
-    arrange(dist_to_utopia) %>%
-    head(5)
-
-  cat("\n=== Parameter Summaries (Ordered by Importance):", file_prefix, "===\n")
-  for (p in ordered_params) {
-    if (p %in% colnames(top_models)) {
-      if (p %in% cat_params) {
-        cat("\nTable for", p, ":\n")
-        print(table(top_models[[p]]))
-      } else {
-        cat("\nMedian", p, ":", median(top_models[[p]], na.rm = TRUE), "\n")
-      }
+  # Cut on all trials so both loss columns share the same groups.
+  loss_by_value <- function(p, rows) {
+    x <- tuning_results[[p]]
+    groups <- factor(x)
+    if (p %in% cont_params) {
+      b <- unique(quantile(x, 0:4 / 4))
+      groups <- cut(x, b, include.lowest = TRUE,
+                    labels = paste(signif(head(b, -1), 3), "to", signif(tail(b, -1), 3)))
     }
+    groups <- droplevels(groups[rows])
+    loss   <- tuning_results$total_combined_loss[rows]
+    paste(sprintf("%s: %.3f / %.3f (%d)", levels(groups), tapply(loss, groups, mean),
+                  tapply(loss, groups, median), as.integer(table(groups))), collapse = "; ")
   }
+  all_rows    <- rep(TRUE, nrow(tuning_results))
+  subset_rows <- if (!is.null(subset)) eval(subset, tuning_results)
+
+  selection <- bind_rows(lapply(params, function(p) {
+    data.frame(
+      parameter    = p,
+      importance   = importance$importance[importance$parameter == p],
+      role         = if (p %in% important) "important" else "other",
+      pareto_front = paste(signif(pareto_front[[p]], 4), collapse = "; "),
+      loss_all     = loss_by_value(p, all_rows),
+      loss_subset  = if (is.null(subset)) NA_character_ else loss_by_value(p, subset_rows),
+      start        = as.numeric(value_of(start, p)),
+      final        = as.numeric(value_of(final, p)),
+      note         = as.character(value_of(note, p))
+    )
+  }))
+  if (length(fixed) > 0) {
+    selection <- bind_rows(selection, data.frame(
+      parameter = names(fixed),
+      role      = "fixed",
+      final     = unname(fixed),
+      note      = vapply(names(fixed), function(p) as.character(value_of(note, p)),
+                         character(1), USE.NAMES = FALSE)
+    ))
+  }
+
+  candidates <- pareto_front %>%
+    select(trial_number, avg_mse, avg_ce, avg_ed, total_combined_loss, all_of(params))
+
+  write.csv(candidates, paste0(file_prefix, "_tuning_results_candidates.csv"), row.names = FALSE)
+  write.csv(selection, paste0(file_prefix, "_tuning_results_selection.csv"), row.names = FALSE, na = "")
+
+  cat("\n=== Parameter Selection (Ordered by Importance):", file_prefix, "===\n")
+  if (!is.null(subset)) {
+    cat("Subset:", deparse(subset), "-", sum(subset_rows), "of", nrow(tuning_results), "trials\n")
+  }
+  cat(sprintf(
+    paste0("\n%s (importance %.3f, %s)\n  Pareto front: %s\n  loss, all trials: %s\n",
+           "  loss, subset: %s\n  start: %s, final: %s, note: %s\n"),
+    selection$parameter, selection$importance, selection$role, selection$pareto_front,
+    selection$loss_all, selection$loss_subset, selection$start, selection$final, selection$note
+  ), sep = "")
 
   p1 <- ggplot(tuning_results_clean, aes(x = metric_1, y = metric_2)) +
     geom_point(aes(color = is_pareto, alpha = 0.7)) +
-    geom_point(data = head(top_models, 5), color = "red", shape = 1, size = 6, stroke = 1.5) +
     scale_color_manual(values = c("FALSE" = "grey60", "TRUE" = "blue")) +
     labs(
       title = paste("Macro View:", file_prefix),
-      subtitle = "Blue points form the Pareto Front. Red circles indicate the Top 5 optimal candidates.",
+      subtitle = "Blue points form the Pareto Front.",
       x = "avg_mse + avg_ce (Minimize)",
       y = "avg_ed (Minimize)",
       color = "Is Pareto Optimal?"
@@ -158,18 +199,18 @@ analyze_tuning <- function(file_prefix, cat_params = c(), cont_params = c()) {
     theme_minimal()
   print(p1)
 
-  top_5_long <- head(top_models, 5) %>%
+  front_long <- pareto_front %>%
     select(trial_number, avg_mse, avg_ce, avg_ed) %>%
     pivot_longer(cols = c(avg_mse, avg_ce, avg_ed),
                  names_to = "loss_component",
                  values_to = "value") %>%
     mutate(trial_number = as.factor(trial_number))
 
-  p2 <- ggplot(top_5_long, aes(x = reorder(trial_number, value), y = value, fill = loss_component)) +
+  p2 <- ggplot(front_long, aes(x = reorder(trial_number, value), y = value, fill = loss_component)) +
     geom_bar(stat = "identity", position = "dodge") +
     scale_fill_brewer(palette = "Set2", labels = c("Categorical Error", "Energy Distance", "MSE")) +
     labs(
-      title = paste("Loss Breakdown of Top 5 Models:", file_prefix),
+      title = paste("Loss Breakdown of the Pareto Front:", file_prefix),
       x = "Trial Number",
       y = "Raw Loss Value",
       fill = "Loss Component"
@@ -198,29 +239,33 @@ analyze_tuning <- function(file_prefix, cat_params = c(), cont_params = c()) {
     }
   }
 
-  invisible(list(clean_data = tuning_results_clean, top_models = top_models))
+  invisible(list(clean_data = tuning_results_clean, pareto_front = pareto_front, selection = selection))
 }
 
 analyze_tuning_set <- function(components) {
   lapply(components, function(cmp) {
-    analyze_tuning(cmp$prefix, cat_params = cmp$cat, cont_params = cmp$cont)
+    results_file <- paste0(cmp$prefix, "_tuning_results.csv")
+    found  <- if (file.exists(results_file)) names(read.csv(results_file, nrows = 1))
+    absent <- setdiff(c(cmp$cat, cmp$cont), found)
+    if (length(absent) > 0) {
+      cat(sprintf("\n[skip] %s has no results for: %s\n", results_file, paste(absent, collapse = ", ")))
+      return(NULL)
+    }
+    analyze_tuning(cmp$prefix, cat_params = cmp$cat, cont_params = cmp$cont,
+                   important = cmp$important, start = cmp$start,
+                   final = cmp$final, fixed = cmp$fixed, note = cmp$note,
+                   batch_step = cmp$batch_step, subset = cmp$subset)
   })
 }
 
 
 retrieveEst <- function(method,
                         track_bm  = FALSE,
-                        overwrite = FALSE,
                         sim_dir   = "./simulations",
                         true_dir  = "../survival/data/True",
                         cc_dir    = "../survival/data/SampleE/SRS",
                         n_rep     = 500) {
   out_file <- results_path(method, sim_dir)
-  if (!overwrite && file.exists(out_file)) {
-    cat(sprintf("[skip] %s already retrieved (%s)\n", method, out_file))
-    return(invisible(out_file))
-  }
-
   n_var <- length(ablation_vars_vec)
   resultCoeff <- resultStdError <- resultCI <- resultBm <- NULL
 
@@ -249,8 +294,6 @@ retrieveEst <- function(method,
         lapply(function(d) d %>% select(-imp_id)) %>%
         lapply(function(dat) match_types(dat, data))
       imp.mids <- imputationList(multi_impset)
-      # Explicit data= so the shared formula's vars resolve in each imputed set,
-      # not in the global env where the formula was built.
       cox.mod <- lapply(imp.mids$imputations, function(d) coxph(cox_formula_true, data = d))
       pooled <- MIcombine(cox.mod)
       capture.output(sumry <- summary(pooled), file = nullfile())
@@ -326,7 +369,6 @@ combine_results <- function(methods, out_file,
 run_ablation_study <- function(study, ablation,
                                baselines = c("VAL", "UNVAL", "CC"),
                                track_bm  = FALSE,
-                               overwrite = FALSE,
                                sim_dir   = "./simulations") {
   active   <- c(baselines, candidate_methods(ablation))
   out_file <- combined_path(study, sim_dir)
@@ -334,9 +376,11 @@ run_ablation_study <- function(study, ablation,
               toupper(study), length(active), out_file))
   cat("    ", paste(active, collapse = ", "), "\n", sep = "")
 
-  for (m in active) {
-    retrieveEst(m, track_bm = track_bm, overwrite = overwrite, sim_dir = sim_dir)
-  }
+  retrieved <- vapply(active, function(m) {
+    !is.null(retrieveEst(m, track_bm = track_bm, sim_dir = sim_dir))
+  }, logical(1))
+  active <- active[retrieved]
+  if (!length(active)) stop("No current ablation data found. Check the input and simulation directories.")
   combine_results(active, out_file = out_file, track_bm = track_bm, sim_dir = sim_dir)
 
   list(active = active, combined_file = out_file)
@@ -353,14 +397,15 @@ compute_summary <- function(combined_file, methods, ablation = NULL,
 
   z <- qnorm(0.975)
   keep_levels <- setdiff(toupper(methods), "VAL")
-  truth_df <- data.frame(Covariate = vars_vec, Truth = truth, stringsAsFactors = FALSE)
+  truth_df <- data.frame(Covariate = vars_vec, Truth = log(truth), stringsAsFactors = FALSE)
 
   long_coeff <- coeff %>%
     filter(Method != "VAL") %>%
     pivot_longer(all_of(vars_vec), names_to = "Covariate", values_to = "Coefficient") %>%
-    mutate(Coefficient = as.numeric(Coefficient)) %>%
+    mutate(Coefficient = as.numeric(Coefficient),
+           Coefficient = ifelse(Coefficient > 0, log(Coefficient), NA_real_)) %>%
     left_join(truth_df, by = "Covariate") %>%
-    mutate(Percent_Bias = (Coefficient - Truth) / Truth * 100)
+    mutate(Percent_Bias = ifelse(Truth != 0, (Coefficient - Truth) / Truth * 100, NA_real_))
 
   long_se <- se %>%
     filter(Method != "VAL") %>%
@@ -373,7 +418,8 @@ compute_summary <- function(combined_file, methods, ablation = NULL,
     pivot_longer(-c(Method, ID), names_to = "key", values_to = "value") %>%
     mutate(bound = ifelse(grepl("\\.lower$", key), "Lower", "Upper"),
            Covariate = sub("\\.(lower|upper)$", "", key),
-           value = as.numeric(value)) %>%
+           value = as.numeric(value),
+           value = ifelse(value > 0, log(value), NA_real_)) %>%
     select(Method, ID, Covariate, bound, value) %>%
     pivot_wider(names_from = bound, values_from = value)
 
@@ -382,8 +428,8 @@ compute_summary <- function(combined_file, methods, ablation = NULL,
     left_join(long_se, by = c("Method", "ID", "Covariate")) %>%
     left_join(long_ci, by = c("Method", "ID", "Covariate")) %>%
     group_by(Method, Covariate) %>%
-    mutate(EmpSE         = sd(Coefficient, na.rm = TRUE),
-           mean_bias_log = mean(log(Coefficient), na.rm = TRUE) - log(Truth)) %>%
+    mutate(EmpSE     = sd(Coefficient, na.rm = TRUE),
+           mean_bias = mean(Coefficient, na.rm = TRUE) - Truth) %>%
     ungroup()
 
   summary <- per_rep %>%
@@ -392,11 +438,12 @@ compute_summary <- function(combined_file, methods, ablation = NULL,
       Mean_Percent_Bias        = mean(Percent_Bias, na.rm = TRUE),
       Empirical_SE             = first(EmpSE),
       RMSE                     = sqrt(mean((Coefficient - Truth)^2, na.rm = TRUE)),
+      Rel_RMSE                 = ifelse(first(Truth) != 0, sqrt(mean((Coefficient - Truth)^2, na.rm = TRUE)) / abs(first(Truth)) * 100, NA_real_),
       Nominal_Coverage         = mean(Truth >= Lower & Truth <= Upper, na.rm = TRUE),
       Oracle_Coverage_corrSE   = mean(Truth >= Coefficient - z * EmpSE &
                                       Truth <= Coefficient + z * EmpSE, na.rm = TRUE),
-      Oracle_Coverage_corrBias = mean(log(Truth) >= (log(Coefficient) - mean_bias_log) - z * ModelSE &
-                                      log(Truth) <= (log(Coefficient) - mean_bias_log) + z * ModelSE, na.rm = TRUE),
+      Oracle_Coverage_corrBias = mean(Truth >= (Coefficient - mean_bias) - z * ModelSE &
+                                      Truth <= (Coefficient - mean_bias) + z * ModelSE, na.rm = TRUE),
       .groups = "drop"
     )
 

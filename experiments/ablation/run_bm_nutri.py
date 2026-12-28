@@ -10,13 +10,9 @@ for _import_path in (_project_root, _project_root / "src"):
         _project_sys.path.insert(0, str(_import_path))
 from sicg.sicg import SICG
 
-import socket
 from pathlib import Path
 
-# Between-imputation-variance (B_m) study on the nutri SRS sample; run from experiments/ablation.
-
 def setup_directories():
-    is_nesi = "nesi.org.nz" in socket.getfqdn() or os.path.exists("/opt/nesi")
     base_path = Path("./simulations/NUTRI")
     sub_dirs = ["NONE", "BOOTSTRAP", "DROPOUT", "SWAG"]
     for folder in sub_dirs:

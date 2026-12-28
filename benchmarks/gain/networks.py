@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-# Adapted from GAIN (Yoon et al. 2018): https://github.com/jsyoon0823/GAIN
+# Adapted from GAIN (Yoon et al., 2018): https://github.com/jsyoon0823/GAIN
 class Generator(nn.Module):
     def __init__(self, dim, h_dim):
         super(Generator, self).__init__()

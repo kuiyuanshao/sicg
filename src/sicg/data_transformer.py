@@ -2,8 +2,10 @@ import pandas as pd
 import numpy as np
 import torch
 from torch.utils.data import Dataset
-from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import OneHotEncoder
+
+
+EPSILON = 1e-6
 
 
 class DataTransformer:
@@ -17,21 +19,37 @@ class DataTransformer:
         self.mins = {}
         self.num_models = {}
         self.cat_encoders = {}
-        self.mode_encoders = {}
 
         self.generated_columns = None
-        self.norm_type = config['processing'].get('normalization', 'gmm')
+        self.dropped_constant_conditions = ()
 
+    def _identify_constant_conditions(self, df):
+        if not self.config['processing'].get('drop_constant_conditions', False):
+            return ()
+        p1_vars, p2_vars = self.data_info['phase1_vars'], self.data_info['phase2_vars']
+        # Training sees validated rows only, so a column like R would shift the output on rows to impute.
+        valid = df[p2_vars[0]].notna().to_numpy()
+        if valid.all() or not valid.any():
+            return ()
+        cond_vars = [
+            c for c in self.data_info['num_vars'] + self.data_info['cat_vars']
+            if c in df.columns and c not in p1_vars and c not in p2_vars
+        ]
+        constant = (
+            df.loc[valid, cond_vars].nunique(dropna=False).eq(1)
+            & df.loc[~valid, cond_vars].nunique(dropna=False).eq(1)
+        )
+        return tuple(constant[constant].index)
 
     def fit(self, df):
         self.df_raw = df
         self.df_transformed = df.copy()
+        self.dropped_constant_conditions = self._identify_constant_conditions(df)
 
         if self.config['processing']['log']:
             self._fit_apply_log()
 
-        self._apply_residuals()
-        self._fit_strategy_gmm()
+        self._fit_zscore()
         self._fit_categorical()
 
         return self
@@ -52,7 +70,6 @@ class DataTransformer:
         out_df = df.copy()
         out_df = self._inverse_categorical(out_df)
         out_df = self._inverse_numeric(out_df)
-        out_df = self._inverse_residuals(out_df)
 
         if self.config['processing']['log']:
             out_df = self._inverse_log(out_df)
@@ -90,7 +107,7 @@ class DataTransformer:
                 processed.update([p1, p2])
 
         for num in self.data_info['num_vars']:
-            if num not in processed:
+            if num not in processed and num not in self.dropped_constant_conditions:
                 vals = self.df_transformed[num].astype(np.float32)
                 shift = np.min(vals)
                 shift = abs(shift) + 1.0 if shift <= 0 else 0.0
@@ -103,149 +120,32 @@ class DataTransformer:
                 df[col] = np.expm1(df[col]) - params['shift']
         return df
 
-    def _apply_residuals(self):
-        if not self.config['model'].get('residual_modeling', False):
-            return
-
-        p1_vars = self.data_info['phase1_vars']
-        p2_vars = self.data_info['phase2_vars']
-        num_vars_set = set(self.data_info['num_vars'])
-
-        for p1, p2 in zip(p1_vars, p2_vars):
-            if p1 in num_vars_set:
-                self.df_transformed[p2] = self.df_transformed[p1] - self.df_transformed[p2]
-
-    def _inverse_residuals(self, df):
-        if not self.config['model'].get('residual_modeling', False):
-            return df
-
-        p1_vars = self.data_info['phase1_vars']
-        p2_vars = self.data_info['phase2_vars']
-        num_vars_set = set(self.data_info['num_vars'])
-
-        for p1, p2 in zip(p1_vars, p2_vars):
-            if p1 in num_vars_set and p1 in df.columns and p2 in df.columns:
-                df[p2] = df[p1] - df[p2]
-        return df
-
-    def _fit_strategy_gmm(self):
-        p2_vars_set = set(self.data_info['phase2_vars'])
-        max_components = self.config['processing']['gmm'].get('max_components', 5)
-
+    def _fit_zscore(self):
         for col in self.data_info['num_vars']:
-            series = pd.to_numeric(self.df_transformed[col], errors='coerce')
-            data = series.dropna().values.reshape(-1, 1)
-
-            if col in p2_vars_set:
-                if max_components == 1:
-                    self.num_models[col] = self._fit_standard(data)
-                    continue
-
-                best_gmm = None
-                best_bic = np.inf
-
-                for k in range(1, max_components + 1):
-                    try:
-                        gmm = GaussianMixture(n_components=k, reg_covar=1e-3, max_iter=100)
-                        gmm.fit(data)
-                        bic = gmm.bic(data)
-                        if bic < best_bic:
-                            best_bic = bic
-                            best_gmm = gmm
-                    except Exception:
-                        continue
-
-                if best_gmm is not None:
-                    if best_gmm.n_components > 1:
-                        print(f"Variable {col} fitted with {best_gmm.n_components} components.")
-
-                    self.num_models[col] = {
-                        'type': 'gmm',
-                        'model': best_gmm,
-                        'means': best_gmm.means_.flatten().astype(np.float32),
-                        'stds': np.sqrt(best_gmm.covariances_.flatten()).astype(np.float32),
-                    }
-
-                    mode_enc = OneHotEncoder(sparse_output=False, handle_unknown='ignore')
-                    mode_enc.fit(np.arange(best_gmm.n_components).reshape(-1, 1))
-                    self.mode_encoders[col] = mode_enc
-            else:
-                self.num_models[col] = self._fit_standard(data)
-
-    def _fit_standard(self, data):
-        mu = float(np.mean(data))
-        sigma = float(np.std(data))
-        return {'type': 'zscore', 'mean': mu, 'std': sigma}
+            if col in self.dropped_constant_conditions:
+                continue
+            data = pd.to_numeric(self.df_transformed[col], errors='coerce').dropna().values
+            self.num_models[col] = {'mean': float(np.mean(data)), 'std': float(np.std(data))}
 
     def _transform_numeric(self):
         collected = {}
-        epsilon = self.config['processing']['gmm'].get('epsilon', 1e-6)
-
         for col, model in self.num_models.items():
             vals = pd.to_numeric(self.df_transformed[col], errors='coerce').values.astype(np.float32)
             mask = ~np.isnan(vals)
             res_val = np.zeros(vals.shape, dtype=np.float32)
-            valid_data = vals[mask]
-
-            if model['type'] == 'const':
-                res_val[mask] = valid_data - model['mean']
-                collected[col] = res_val
-
-            elif model['type'] == 'zscore':
-                res_val[mask] = (valid_data - model['mean']) / (model['std'] + epsilon)
-                collected[col] = res_val
-
-            elif model['type'] == 'gmm':
-                gmm = model['model']
-                v_data_reshaped = valid_data.reshape(-1, 1)
-                probs = gmm.predict_proba(v_data_reshaped)
-                comps = probs.argmax(axis=1)
-
-                norm_vals = (valid_data - model['means'][comps]) / (model['stds'][comps] + epsilon)
-                res_val[mask] = norm_vals
-                collected[col] = res_val
-
-                mode_enc = self.mode_encoders[col]
-                mode_1hot = mode_enc.transform(comps.reshape(-1, 1))
-
-                for i in range(mode_1hot.shape[1]):
-                    mode_col = f"{col}_mode_{i}"
-                    res_mode = np.zeros(vals.shape, dtype=np.float32)
-                    res_mode[mask] = mode_1hot[:, i]
-                    collected[mode_col] = res_mode
-
+            res_val[mask] = (vals[mask] - model['mean']) / (model['std'] + EPSILON)
+            collected[col] = res_val
         return collected
 
     def _inverse_numeric(self, out_df):
-        epsilon = self.config['processing']['gmm'].get('epsilon', 1e-6)
-
         for col, model in self.num_models.items():
-            if col not in out_df.columns: continue
-
-            if model['type'] == 'const':
-                out_df[col] = out_df[col] + model['mean']
-
-            elif model['type'] == 'zscore':
-                out_df[col] = out_df[col] * (model['std'] + epsilon) + model['mean']
-
-            elif model['type'] == 'gmm':
-                mode_enc = self.mode_encoders.get(col)
-                if mode_enc:
-                    n_modes = len(model['means'])
-                    mode_cols = [f"{col}_mode_{i}" for i in range(n_modes)]
-                    pres = [c for c in mode_cols if c in out_df.columns]
-
-                    if pres:
-                        modes = np.argmax(out_df[pres].values, axis=1)
-                        stds = model['stds'][modes]
-                        means = model['means'][modes]
-                        out_df[col] = out_df[col] * (stds + epsilon) + means
-                        out_df = out_df.drop(columns=pres, errors='ignore')
+            if col in out_df.columns:
+                out_df[col] = out_df[col] * (model['std'] + EPSILON) + model['mean']
         return out_df
 
     def _fit_categorical(self):
         for col in self.data_info['cat_vars']:
-            if col in self.df_transformed.columns:
+            if col in self.df_transformed.columns and col not in self.dropped_constant_conditions:
                 non_null_mask = self.df_transformed[col].notna()
                 if non_null_mask.sum() == 0:
                     continue
@@ -283,22 +183,67 @@ class DataTransformer:
 
         return collected
 
+    def inverse_transform_p2(self, gen_array, p2_cols, phase2_vars):
+        col_to_idx = {c: i for i, c in enumerate(p2_cols)}
+        use_log = bool(self.config['processing']['log'])
+        decoded = {}
+
+        for var in phase2_vars:
+            if var in self.cat_encoders:
+                enc = self.cat_encoders[var]
+                cats = enc.categories_[0]
+                present_idxs = []
+                present_cats = []
+                for cat_val in cats:
+                    cname = f"{var}_{cat_val}"
+                    idx = col_to_idx.get(cname)
+                    if idx is not None:
+                        present_idxs.append(idx)
+                        present_cats.append(cat_val)
+                if not present_idxs:
+                    continue
+                logits = gen_array[:, present_idxs]
+                indices = np.argmax(logits, axis=1)
+                raw_dec = np.asarray(present_cats, dtype=object)[indices]
+                try:
+                    decoded[var] = pd.to_numeric(raw_dec)
+                except (ValueError, TypeError):
+                    decoded[var] = raw_dec
+            elif var in col_to_idx:
+                vals = gen_array[:, col_to_idx[var]].astype(np.float64, copy=True)
+                if var in self.num_models:
+                    model = self.num_models[var]
+                    vals = vals * (model['std'] + EPSILON) + model['mean']
+                if use_log and var in self.mins:
+                    vals = np.expm1(vals) - self.mins[var]['shift']
+                decoded[var] = vals
+
+        return decoded
+
     def _inverse_categorical(self, out_df):
+        cols_to_drop = []
+        new_cols = {}
         for col, enc in self.cat_encoders.items():
             cat_names = [f"{col}_{c}" for c in enc.categories_[0]]
             present = [c for c in cat_names if c in out_df.columns]
-            if not present: continue
+            if not present:
+                continue
 
             logits = out_df[present].values
             indices = np.argmax(logits, axis=1)
             decoded = enc.categories_[0][indices]
 
             try:
-                out_df[col] = pd.to_numeric(decoded)
-            except:
-                out_df[col] = decoded
+                new_cols[col] = pd.to_numeric(decoded)
+            except (ValueError, TypeError):
+                new_cols[col] = decoded
 
-            out_df = out_df.drop(columns=present, errors='ignore')
+            cols_to_drop.extend(present)
+
+        if cols_to_drop:
+            out_df = out_df.drop(columns=cols_to_drop, errors='ignore')
+        for col, values in new_cols.items():
+            out_df[col] = values
         return out_df
 
     def get_dims(self):
@@ -308,9 +253,7 @@ class DataTransformer:
 
         cols = self.generated_columns if self.generated_columns else []
         for col in cols:
-            if "_mode_" in col:
-                base = col.split("_mode_")[0]
-            elif "_" in col:
+            if "_" in col:
                 parts = col.split('_')
                 base = col
                 for i in range(len(parts) - 1, 0, -1):

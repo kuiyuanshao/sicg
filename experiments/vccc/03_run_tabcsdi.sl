@@ -1,23 +1,21 @@
 #!/bin/bash -e
-#SBATCH --job-name=tabcsdi_sim
+#SBATCH --job-name=tabcsdi_vccc
 #SBATCH --partition=milan
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=4G
-#SBATCH --time=168:00:00
+#SBATCH --time=60:00:00
 #SBATCH --array=1-100
 
 module purge
 module load Python/3.11.3-gimkl-2022a
 
 export PYTHONNOUSERSITE=1
-source "${VIRTUAL_ENV_PATH:?Set VIRTUAL_ENV_PATH to your Python environment}/bin/activate"
+source "${VIRTUAL_ENV_PATH:-/nesi/nobackup/uoa04264/sird-laplace-venv}/bin/activate"
 
-# NeSI doubles cpus-per-task at submission (8 -> 16 effective).
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK}
+export OPENBLAS_NUM_THREADS=${SLURM_CPUS_PER_TASK}
 export MKL_NUM_THREADS=${SLURM_CPUS_PER_TASK}
 
-# Each array task = ONE replicate (= task id), run sequentially across ALL designs.
-# 100 reps per design (array 1-100). Existing results are skipped by the python.
 REP=$SLURM_ARRAY_TASK_ID
 DESIGNS=("srs" "rs" "wrs" "sfs" "ods_tail" "neyman_ods" "neyman_inf")
 

@@ -10,13 +10,11 @@ for _import_path in (_project_root, _project_root / "src"):
         _project_sys.path.insert(0, str(_import_path))
 from sicg.sicg import SICG
 
-import socket
 from pathlib import Path
 
 def setup_directories():
-    is_nesi = "nesi.org.nz" in socket.getfqdn() or os.path.exists("/opt/nesi")
     base_path = Path("./simulations")
-    sub_dirs = ["UNPACK", "PACK", "UNPACK_INFO", "PACK_MML", "UNPACK_CE", "UNPACK_SEMISUPERVISED", "UNPACK_RESIDUALMODELING", "BOOTSTRAP", "SWAG", "DROPOUT"]
+    sub_dirs = ["UNPACK", "PACK", "PACK_SINGLE", "SWAG", "DROPOUT"]
     for folder in sub_dirs:
         target = base_path / folder
         target.mkdir(parents=True, exist_ok=True)
@@ -87,29 +85,9 @@ CONFIG_PROFILES = {
         "yaml_file": "./result_configs/config_pack.yaml",
         "output_dir": "PACK"
     },
-    "unpack_info": {
-        "yaml_file": "./result_configs/config_unpack_info.yaml",
-        "output_dir": "UNPACK_INFO"
-    },
-    "pack_mml": {
-        "yaml_file": "./result_configs/config_pack_mml.yaml",
-        "output_dir": "PACK_MML"
-    },
-    "unpack_ce": {
-        "yaml_file": "./result_configs/config_unpack_ce.yaml",
-        "output_dir": "UNPACK_CE"
-    },
-    "unpack_semisupervised": {
-        "yaml_file": "./result_configs/config_unpack_semisupervised.yaml",
-        "output_dir": "UNPACK_SEMISUPERVISED"
-    },
-    "unpack_residualmodeling": {
-        "yaml_file": "./result_configs/config_unpack_residualmodeling.yaml",
-        "output_dir": "UNPACK_RESIDUALMODELING"
-    },
-    "bootstrap": {
-        "yaml_file": "./result_configs/config_bootstrap.yaml",
-        "output_dir": "BOOTSTRAP"
+    "pack_single": {
+        "yaml_file": "./result_configs/config_pack_single.yaml",
+        "output_dir": "PACK_SINGLE"
     },
     "dropout": {
         "yaml_file": "./result_configs/config_dropout.yaml",
@@ -126,7 +104,7 @@ def main():
     parser.add_argument(
         "--profile",
         type=str,
-        default="unpack_ce",
+        default="unpack",
         choices=list(CONFIG_PROFILES.keys())
     )
     parser.add_argument(

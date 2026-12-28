@@ -2,8 +2,6 @@ import os
 import socket
 import argparse
 import yaml
-import time
-import csv
 from pathlib import Path
 import sys
 from pathlib import Path as _ProjectPath
@@ -31,17 +29,18 @@ data_info_srs = {
         "AGE_AT_DX_ONSET_v", "YEAR_OF_DX_ONSET_v",
         "AGE_AT_DX_ONSET_nv", "YEAR_OF_DX_ONSET_nv",
         "CD4_COUNT_BSL_v", "CD4_COUNT_1Y_v", "VL_COUNT_BSL_v", "VL_COUNT_BSL_nv",
-        "CD4_COUNT_BSL_sqrt_v", "CD4_COUNT_1Y_sqrt_v", "VL_COUNT_BSL_LOG_v", "VL_COUNT_BSL_LOG_nv"
+        "CD4_COUNT_BSL_sqrt_v", "CD4_COUNT_1Y_sqrt_v", "VL_COUNT_BSL_LOG_v", "VL_COUNT_BSL_LOG_nv",
+        "TIME_v", "TIME_nv"
     ],
     "phase2_vars": [
         "AGE_AT_MED_START_v", "AGE_AT_MED_STOP_v", "GENERIC_ART_NAME_v",
-        "AGE_AT_DX_ONSET_v", "DIAGNOSIS_v", "YEAR_OF_DX_ONSET_v", "ANY_OI_v",
+        "AGE_AT_DX_ONSET_v", "DIAGNOSIS_v", "YEAR_OF_DX_ONSET_v", "ANY_OI_v", "TIME_v",
         "VL_COUNT_BSL_v",
         "VL_COUNT_BSL_LOG_v"
     ],
     "phase1_vars": [
         "AGE_AT_MED_START_nv", "AGE_AT_MED_STOP_nv", "GENERIC_ART_NAME_nv",
-        "AGE_AT_DX_ONSET_nv", "DIAGNOSIS_nv", "YEAR_OF_DX_ONSET_nv", "ANY_OI_nv",
+        "AGE_AT_DX_ONSET_nv", "DIAGNOSIS_nv", "YEAR_OF_DX_ONSET_nv", "ANY_OI_nv", "TIME_nv",
         "VL_COUNT_BSL_nv",
         "VL_COUNT_BSL_LOG_nv"
     ]
@@ -146,8 +145,6 @@ def main():
     data_root, save_dir, sim_root = setup_env(data_folder)
     print(f"[{args.profile.upper()}] Environment ready.")
 
-    timing_data = []
-
     start_idx = 1
     end_idx = 501
     task_id = 1
@@ -166,7 +163,6 @@ def main():
         print(f"SLURM Array Mode: Task ID {task_id}, processing indices {start_idx} to {end_idx - 1}")
 
     for i in range(start_idx, end_idx):
-        start_time = time.time()
         digit = str(i).zfill(4)
 
         file_path = data_root / "Sample" / data_folder / f"{digit}.csv"
@@ -183,19 +179,6 @@ def main():
             gain_mod.impute(save_path=str(save_path))
         else:
             print(f"[{data_folder}] Result exists at {save_path}. Skipping.")
-
-        end_time = time.time()
-        iteration_time = end_time - start_time
-        timing_data.append([i, iteration_time])
-
-    if timing_data:
-        (sim_root / "time").mkdir(parents=True, exist_ok=True)
-        csv_file_path = sim_root / "time" / f"gain_{args.profile}_iteration_times_task_{task_id}.csv"
-        with open(csv_file_path, mode='w', newline='') as file:
-            writer = csv.writer(file)
-            writer.writerow(["Iteration", "Time_Seconds"])
-            writer.writerows(timing_data)
-        print(f"Saved timing data to {csv_file_path}")
 
 if __name__ == "__main__":
     main()

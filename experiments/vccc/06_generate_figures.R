@@ -3,14 +3,15 @@ ne <- new.env(); load("./simulations/results/results_COMBINED.RData", envir=ne)
 OUT <- "./simulations/results"; dir.create(OUT, recursive=TRUE, showWarnings=FALSE)
 
 method_map  <- c(CC="CC", mice="MICE-PMM", rf="MICE-RF", mixgb="MIXGB", tabcsdi="TabCSDI", gain="GAIN", raking="RAKING", sicg="SICG")
-mlev <- unname(method_map); face_vec <- ifelse(mlev %in% c("SICG"),"bold","plain")
+mlev <- unname(method_map[names(method_map) %in% unique(ne$combined_long$Method)])
+face_vec <- ifelse(mlev == "SICG", "bold", "plain")
 design_disp <- c(SRS="SRS",RS="RS",WRS="WRS",ODS_TAIL="ODS-Tail",NEYMAN_ODS="Neyman-ODS",SFS="SFS",NEYMAN_INF="Neyman-IF")
 dlev <- c("SRS","RS","WRS","ODS-Tail","Neyman-ODS","SFS","Neyman-IF")
 design_cols <- c("SRS"="#999999","RS"="#A6CEE3","WRS"="#1F78B4","ODS-Tail"="#B2DF8A","Neyman-ODS"="#33A02C","SFS"="#FDBF6F","Neyman-IF"="#FF7F00")
 model_map <- c(LM="Gaussian", LOGISTIC="Binomial", COX="Cox")
 cov_disp <- c(CD4_COUNT_BSL_sqrt_v="Baseline CD4", VL_COUNT_BSL_LOG_v="Baseline VL", AGE_AT_MED_START_v="Age at ART",
               YEAR_OF_ENROLLMENT="Enrolment yr", SEX="Sex")
-phase_disp <- c("Baseline CD4"="Phase-Two Covariates","Baseline VL"="Phase-Two Covariates","Age at ART"="Phase-Two Covariates","Enrolment yr"="Phase-One Covariates","Sex"="Phase-One Covariates")
+phase_disp <- c("Baseline CD4"="Focal Continuous Covariates","Baseline VL"="Focal Continuous Covariates","Age at ART"="Focal Continuous Covariates","Enrolment yr"="Other Phase-One Covariates","Sex"="Other Phase-One Covariates")
 model_covs <- list(
   Gaussian = c("CD4_COUNT_BSL_sqrt_v","VL_COUNT_BSL_LOG_v","AGE_AT_MED_START_v","SEX"),
   Binomial = c("CD4_COUNT_BSL_sqrt_v","AGE_AT_MED_START_v","SEX","YEAR_OF_ENROLLMENT"),
@@ -36,7 +37,7 @@ save_model <- function(mo, base){
     mutate(ymin=sapply(s,`[`,1),lower=sapply(s,`[`,2),mid=sapply(s,`[`,3),upper=sapply(s,`[`,4),ymax=sapply(s,`[`,5)) %>% select(-s) %>% filter(!is.na(mid))
   cl <- gs %>% group_by(cov) %>% summarise(clip=nicec(quantile(abs(c(lower,upper)),0.90,na.rm=TRUE)), .groups="drop")
   gd <- gs %>% left_join(cl, by="cov") %>% mutate(across(c(ymin,lower,mid,upper,ymax), ~pmax(-clip,pmin(clip,.))),
-                                                 phase=factor(unname(phase_disp[as.character(cov)]), levels=c("Phase-Two Covariates","Phase-One Covariates")))
+                                                 phase=factor(unname(phase_disp[as.character(cov)]), levels=c("Focal Continuous Covariates","Other Phase-One Covariates")))
   p <- ggplot(gd, aes(method, colour=design)) +
     geom_hline(yintercept=0, linetype="dashed", colour="grey25", linewidth=0.4) +
     geom_boxplot(aes(ymin=ymin,lower=lower,middle=mid,upper=upper,ymax=ymax), stat="identity", fill=NA, linewidth=0.34, width=0.62, position=position_dodge2(padding=0.12)) +

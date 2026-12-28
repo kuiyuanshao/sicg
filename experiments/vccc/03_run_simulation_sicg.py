@@ -2,8 +2,6 @@ import os
 import socket
 import argparse
 import yaml
-import time
-import csv
 from pathlib import Path
 import sys
 from pathlib import Path as _ProjectPath
@@ -31,17 +29,18 @@ data_info_srs = {
         "AGE_AT_DX_ONSET_v", "YEAR_OF_DX_ONSET_v",
         "AGE_AT_DX_ONSET_nv", "YEAR_OF_DX_ONSET_nv",
         "CD4_COUNT_BSL_v", "CD4_COUNT_1Y_v", "VL_COUNT_BSL_v", "VL_COUNT_BSL_nv",
-        "CD4_COUNT_BSL_sqrt_v", "CD4_COUNT_1Y_sqrt_v", "VL_COUNT_BSL_LOG_v", "VL_COUNT_BSL_LOG_nv"
+        "CD4_COUNT_BSL_sqrt_v", "CD4_COUNT_1Y_sqrt_v", "VL_COUNT_BSL_LOG_v", "VL_COUNT_BSL_LOG_nv",
+        "TIME_v", "TIME_nv"
     ],
     "phase2_vars": [
         "AGE_AT_MED_START_v", "AGE_AT_MED_STOP_v", "GENERIC_ART_NAME_v",
-        "AGE_AT_DX_ONSET_v", "DIAGNOSIS_v", "YEAR_OF_DX_ONSET_v", "ANY_OI_v",
+        "AGE_AT_DX_ONSET_v", "DIAGNOSIS_v", "YEAR_OF_DX_ONSET_v", "ANY_OI_v", "TIME_v",
         "VL_COUNT_BSL_v",
         "VL_COUNT_BSL_LOG_v"
     ],
     "phase1_vars": [
         "AGE_AT_MED_START_nv", "AGE_AT_MED_STOP_nv", "GENERIC_ART_NAME_nv",
-        "AGE_AT_DX_ONSET_nv", "DIAGNOSIS_nv", "YEAR_OF_DX_ONSET_nv", "ANY_OI_nv",
+        "AGE_AT_DX_ONSET_nv", "DIAGNOSIS_nv", "YEAR_OF_DX_ONSET_nv", "ANY_OI_nv", "TIME_nv",
         "VL_COUNT_BSL_nv",
         "VL_COUNT_BSL_LOG_nv"
     ]
@@ -55,12 +54,7 @@ DATA_INFOS = {
         "phase2_vars": data_info_srs["phase2_vars"],
         "phase1_vars": data_info_srs["phase1_vars"]
     },
-    "wrs": {
-        "cat_vars": data_info_srs["cat_vars"],
-        "num_vars": data_info_srs["num_vars"] + ["wrs"],
-        "phase2_vars": data_info_srs["phase2_vars"],
-        "phase1_vars": data_info_srs["phase1_vars"]
-    },
+    "wrs": data_info_srs,
     "sfs": {
         "cat_vars": data_info_srs["cat_vars"],
         "num_vars": data_info_srs["num_vars"] + ["score"],
@@ -117,7 +111,7 @@ def setup_env(data_folder):
     is_nesi = "nesi.org.nz" in socket.getfqdn() or os.path.exists("/opt/nesi")
     sim_root = Path("./simulations")
     data_root = Path("./data")
-    save_dir = sim_root / data_folder / "sicg"
+    save_dir = sim_root / data_folder / "sicg_bootstrap"
     save_dir.mkdir(parents=True, exist_ok=True)
 
     return data_root, save_dir, sim_root
@@ -148,8 +142,6 @@ def main():
     data_root, save_dir, sim_root = setup_env(data_folder)
     print(f"[{args.profile.upper()}] Environment ready.")
 
-    timing_data = []
-
     start_idx = 1
     end_idx = 501
     task_id = 1
@@ -168,7 +160,6 @@ def main():
         print(f"SLURM Array Mode: Task ID {task_id}, processing indices {start_idx} to {end_idx - 1}")
 
     for i in range(start_idx, end_idx):
-        start_time = time.time()
         digit = str(i).zfill(4)
         file_path = data_root / "Sample" / data_folder / f"{digit}.csv"
         save_path = save_dir / f"{digit}.parquet"
@@ -181,22 +172,11 @@ def main():
             print(f"[{data_folder}] Result not found. Processing: {file_path} -> {save_path}")
             sicg_mod = SICG(base_config, data_info)
             sicg_mod.fit(str(file_path))
-            sicg_mod.impute(save_path=str(save_path))
+            temporary_path = save_path.with_suffix(".parquet.tmp")
+            sicg_mod.impute(save_path=str(temporary_path))
+            temporary_path.replace(save_path)
         else:
             print(f"[{data_folder}] Result exists at {save_path}. Skipping.")
-
-        end_time = time.time()
-        iteration_time = end_time - start_time
-        timing_data.append([i, iteration_time])
-
-    if timing_data:
-        (sim_root / "time").mkdir(parents=True, exist_ok=True)
-        csv_file_path = sim_root / "time" / f"sicg_{args.profile}_iteration_times_task_{task_id}.csv"
-        with open(csv_file_path, mode='w', newline='') as file:
-            writer = csv.writer(file)
-            writer.writerow(["Iteration", "Time_Seconds"])
-            writer.writerows(timing_data)
-        print(f"Saved timing data to {csv_file_path}")
 
 
 if __name__ == "__main__":

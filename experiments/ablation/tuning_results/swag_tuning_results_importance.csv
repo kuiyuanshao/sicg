@@ -1,2 +1,2 @@
-parameter,importance
-lr,1.0
+parameter,importance,importance_data,importance_dist
+lr,1.0,1.0,1.0

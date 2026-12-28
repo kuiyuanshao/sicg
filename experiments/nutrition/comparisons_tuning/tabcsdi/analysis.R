@@ -1,8 +1,22 @@
 source("../../../../R/tuning_analysis.R")
 
-search_space <- c("lr", "batch_size", "featureemb")
-importance <- read.csv("tabcsdi_tuning_results_importance.csv")
+tabcsdi_fixed <- c(channels = 128, nheads = 2, layers = 2, num_steps = 60,
+                   diffusion_embedding_dim = 128)
 
-vals <- pareto_medians("tabcsdi_tuning_results.csv", search_space, digits = 5)
-vals
-importance
+record_selection(
+  "tabcsdi",
+  cat_params  = c("batch_size", "featureemb"),
+  cont_params = c("lr"),
+  final = c(lr = 2e-4, batch_size = 32, featureemb = 15),
+  fixed = tabcsdi_fixed,
+  note  = c(lr = "rounded",
+            setNames(rep("fixed after the VCCC importance analysis", length(tabcsdi_fixed)),
+                     names(tabcsdi_fixed)))
+)
+
+record_selection(
+  "tabcsdi_epoch",
+  cont_params = c("epochs"),
+  final = c(epochs = 3000),
+  note  = c(epochs = "reduced to limit computation")
+)

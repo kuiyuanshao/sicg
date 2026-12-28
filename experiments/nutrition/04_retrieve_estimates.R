@@ -30,18 +30,31 @@ method_mapping <- c(
   "rf" = "MICE-RF",
   "mixgb" = "MIXGB",
   "raking" = "RAKING",
-  "sicg" = "SICG",
 
+  "sicg" = "SICG",
   "tabcsdi" = "TABCSDI",
   "gain" = "GAIN"
 )
 
 retrieveEst <- function(method) {
+  input_dir <- if (method == "sicg") Sys.getenv("SICG_RESULT_DIR", "sicg_bootstrap") else method
   res_sbp_coeff <- res_sbp_se <- res_sbp_ci <- NULL
   res_htn_coeff <- res_htn_se <- res_htn_ci <- NULL
 
   out_method <- unname(method_mapping[method])
   sampling_designs <- c("SRS", "RS", "WRS", "SFS", "ODS_TAIL", "Neyman_ODS", "Neyman_INF")
+
+  vars_vec <- c("Intercept", "ln_na_true", "c_age", "c_bmi", "high_chol", "usborn", "female", "bkg_pr", "bkg_o", "ln_na_true:c_age")
+
+  save_results <- function(coeff, se, ci, prefix) {
+    if (is.null(coeff)) return(invisible(NULL))
+    coeff <- setNames(as.data.frame(coeff, stringsAsFactors = FALSE), c(vars_vec, "Design", "Method", "ID"))
+    se <- setNames(as.data.frame(se, stringsAsFactors = FALSE), c(vars_vec, "Design", "Method", "ID"))
+    ci <- setNames(as.data.frame(ci, stringsAsFactors = FALSE),
+                   c(paste0(vars_vec, ".lower"), paste0(vars_vec, ".upper"), "Design", "Method", "ID"))
+    save(coeff, se, ci, file = file.path(out_dir, paste0("results_", prefix, "_", out_method, ".RData")))
+    invisible(NULL)
+  }
 
   for (i in 1:500) {
     digit <- stringr::str_pad(i, 4, pad = "0")
@@ -83,7 +96,6 @@ retrieveEst <- function(method) {
         if (!file.exists(samp_file)) next
 
         if (method == "complete_case") {
-          # Genuine complete case: UNWEIGHTED analysis of the validated rows, every design.
           samp <- read.csv(samp_file)
           samp <- match_types(samp, data)
           samp <- samp[!is.na(samp$ln_na_true), ]
@@ -100,9 +112,6 @@ retrieveEst <- function(method) {
           res_htn_ci <- rbind(res_htn_ci, c(suppressMessages(confint(mod_htn))[, 1], suppressMessages(confint(mod_htn))[, 2], toupper(j), out_method, digit))
 
         } else if (method == "ipw") {
-          # Design-weighted (Horvitz-Thompson) complete case = IPW; kept in the pipeline
-          # for the record but NOT reported in the thesis (raking is the design-based
-          # comparator there). Reproduces the previous design-weighted "complete_case".
           samp <- read.csv(samp_file)
           samp <- match_types(samp, data)
           samp <- samp[!is.na(samp$ln_na_true), ]
@@ -142,8 +151,7 @@ retrieveEst <- function(method) {
           res_htn_ci <- rbind(res_htn_ci, c(suppressMessages(confint(mod_htn))[, 1], suppressMessages(confint(mod_htn))[, 2], toupper(j), out_method, digit))
 
         } else if (method == "gain") {
-          # GAIN is single imputation: use model SE/CI directly, no Rubin pooling.
-          res_file <- file.path(sim_root, j, method, paste0(digit, ".parquet"))
+          res_file <- file.path(sim_root, j, input_dir, paste0(digit, ".parquet"))
           if (!file.exists(res_file)) next
           single <- match_types(as.data.frame(read_parquet(res_file)), data)
           mod_sbp <- lm(f_sbp, data = single)
@@ -173,7 +181,7 @@ retrieveEst <- function(method) {
 
         } else {
           if (method %in% c("sicg", "tabcsdi")) {
-            res_file <- file.path(sim_root, j, method, paste0(digit, ".parquet"))
+            res_file <- file.path(sim_root, j, input_dir, paste0(digit, ".parquet"))
             if (!file.exists(res_file)) next
             multi_impset <- read_parquet(res_file)
             multi_impset <- multi_impset %>% group_split(imp_id)
@@ -228,29 +236,14 @@ retrieveEst <- function(method) {
     }
   }
 
-  vars_vec <- c("Intercept", "ln_na_true", "c_age", "c_bmi", "high_chol", "usborn", "female", "bkg_pr", "bkg_o", "ln_na_true:c_age")
-
-  save_results <- function(coeff, se, ci, prefix) {
-    if (!is.null(coeff)) {
-      coeff <- as.data.frame(coeff, stringsAsFactors = FALSE)
-      names(coeff) <- c(vars_vec, "Design", "Method", "ID")
-
-      se <- as.data.frame(se, stringsAsFactors = FALSE)
-      names(se) <- c(vars_vec, "Design", "Method", "ID")
-
-      ci <- as.data.frame(ci, stringsAsFactors = FALSE)
-      names(ci) <- c(paste0(vars_vec, ".lower"), paste0(vars_vec, ".upper"), "Design", "Method", "ID")
-
-      save(coeff, se, ci, file = file.path(out_dir, paste0("results_", prefix, "_", out_method, ".RData")))
-    }
-  }
-
   save_results(res_sbp_coeff, res_sbp_se, res_sbp_ci, "SBP")
   save_results(res_htn_coeff, res_htn_se, res_htn_ci, "HTN")
   cat(sprintf("Method %s retrieved\n", out_method))
 }
 
-methods <- names(method_mapping)
+args <- commandArgs(trailingOnly = TRUE)
+methods <- if (length(args)) args else names(method_mapping)
+if (any(!methods %in% names(method_mapping))) stop("Unknown method: ", paste(setdiff(methods, names(method_mapping)), collapse = ", "))
 for (method in methods) {
   retrieveEst(method)
 }
@@ -311,33 +304,3 @@ combine <- function() {
 }
 
 combine()
-
-combine_times <- function() {
-  time_dir <- file.path(sim_root, "time")
-  if (!dir.exists(time_dir)) { cat("No time/ directory; skipping timing bind.\n"); return(invisible(NULL)) }
-  time_methods <- c("mice", "rf", "mixgb", "raking", "gain", "sicg", "tabcsdi")
-  recs <- list()
-  for (m in time_methods) {
-    fs <- list.files(time_dir, pattern = sprintf("(^|_)%s_.*iteration_times.*\\.csv$", m), full.names = TRUE)
-    for (f in fs) {
-      d <- tryCatch(read.csv(f), error = function(e) NULL)
-      if (is.null(d) || !("Time_Seconds" %in% names(d))) next
-      recs[[length(recs) + 1]] <- data.frame(
-        Method = unname(method_mapping[m]),
-        Design = if ("Design" %in% names(d)) as.character(d$Design) else NA_character_,
-        Time_Seconds = as.numeric(d$Time_Seconds),
-        stringsAsFactors = FALSE
-      )
-    }
-  }
-  if (!length(recs)) { cat("No timing files found in", time_dir, "\n"); return(invisible(NULL)) }
-  combined_times <- do.call(rbind, recs)
-  rownames(combined_times) <- NULL
-  save(combined_times, file = file.path(out_dir, "results_TIMES.RData"))
-  write.csv(combined_times, file = file.path(out_dir, "results_TIMES.csv"), row.names = FALSE)
-  cat(sprintf("Bound %d timing datapoints across %d methods -> %s\n",
-              nrow(combined_times), length(unique(combined_times$Method)),
-              file.path(out_dir, "results_TIMES.RData")))
-}
-
-combine_times()

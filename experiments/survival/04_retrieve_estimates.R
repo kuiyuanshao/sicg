@@ -41,12 +41,14 @@ f_surv_me_e  <- as.formula(paste("Surv(T_I, EVENT) ~", .me_rhs))
 method_mapping <- c(
   "true" = "VAL", "me" = "UNVAL", "complete_case" = "CC", "ipw" = "IPW",
   "mice" = "MICE-PMM", "rf" = "MICE-RF", "mixgb" = "MIXGB", "raking" = "RAKING",
-  "sicg" = "SICG",  "tabcsdi" = "TABCSDI", "gain" = "GAIN")
+  "sicg" = "SICG",
+  "gain" = "GAIN")
 
 safe_load <- function(file, envir = parent.frame())
   tryCatch({ load(file, envir = envir); TRUE }, error = function(e) FALSE)
 
 retrieveEst <- function(method) {
+  input_dir <- if (method == "sicg") Sys.getenv("SICG_RESULT_DIR", "sicg_bootstrap") else method
   resultCoeff <- resultStdError <- resultCI <- NULL
   out_method <- unname(method_mapping[method])
   sampling_designs <- c("SRS", "Balance", "Neyman")
@@ -73,7 +75,6 @@ retrieveEst <- function(method) {
     } else {
       for (j in sampling_designs) {
         if (method == "complete_case") {
-          # Genuine complete case: UNWEIGHTED coxph on the validated rows, every design.
           samp <- read.csv(file.path(data_root, sample_type, j, paste0(digit, ".csv")))
           samp <- match_types(samp, data)
 
@@ -84,7 +85,6 @@ retrieveEst <- function(method) {
           resultCI <- rbind(resultCI, c(exp(confint(cox.mod)[, 1]), exp(confint(cox.mod)[, 2]), toupper(j), out_method, digit))
 
         } else if (method == "ipw") {
-          # Design-weighted complete case = IPW; kept for the record, NOT in the thesis.
           samp <- read.csv(file.path(data_root, sample_type, j, paste0(digit, ".csv")))
           samp <- match_types(samp, data)
 
@@ -107,20 +107,20 @@ retrieveEst <- function(method) {
           resultCI <- rbind(resultCI, c(exp(confint(cox.mod))[, 1], exp(confint(cox.mod))[, 2], toupper(j), out_method, digit))
 
         } else {
-          if (!(method %in% c("sicg", "tabcsdi"))) {
+          if (method != "sicg") {
             temp_env <- new.env()
             if (!safe_load(file.path(sim_root, sample_type, j, method, paste0(digit, ".RData")), temp_env)) next
             multi_impset <- temp_env[[ls(temp_env)[1]]]
           } else {
             multi_impset <- tryCatch(
-              read_parquet(file.path(sim_root, sample_type, j, method, paste0(digit, ".parquet"))),
+              read_parquet(file.path(sim_root, sample_type, j, input_dir, paste0(digit, ".parquet"))),
               error = function(e) NULL)
             if (is.null(multi_impset)) next
             multi_impset <- multi_impset %>% group_split(imp_id)
             multi_impset <- lapply(multi_impset, function(d) d %>% select(-imp_id))
           }
 
-          if (method %in% c("sicg", "mixgb", "tabcsdi")) {
+          if (method %in% c("sicg", "mixgb")) {
             multi_impset <- lapply(multi_impset, function(dat) {
               match_types(dat, data)
             })
@@ -135,7 +135,6 @@ retrieveEst <- function(method) {
             stop(sprintf("MI branch: no imp.mids constructor for method '%s'", method))
           }
 
-          # data = d forces coxph to find outcome vars in each imputation, not f_surv's global env
           cox.mod <- lapply(imp.mids$imputations, function(d) coxph(f_surv, data = d))
           pooled <- MIcombine(cox.mod)
           capture.output(sumry <- summary(pooled), file = nullfile())
@@ -169,7 +168,7 @@ retrieveEst <- function(method) {
   cat(sprintf("Method %s (%s) retrieved\n", out_method, sample_type))
 }
 
-methods <- c("true", "me", "complete_case", "ipw", "mice", "rf", "mixgb", "raking", "sicg", "tabcsdi", "gain")
+methods <- c("true", "me", "complete_case", "ipw", "mice", "rf", "mixgb", "raking", "sicg", "gain")
 run_methods <- methods
 
 combine <- function() {
@@ -196,37 +195,8 @@ combine <- function() {
   save(list = save_objs, file = file.path(out_dir, "results_COMBINED.RData"))
 }
 
-combine_times <- function() {
-  time_methods <- c("mice", "rf", "mixgb", "raking", "gain", "sicg", "tabcsdi")
-  recs <- list()
-  for (st in all_sample_types) {
-    time_dir <- file.path(sim_root, "time", st)
-    if (!dir.exists(time_dir)) { cat("No time/", st, "directory; skipping.\n"); next }
-    for (m in time_methods) {
-      fs <- list.files(time_dir, pattern = sprintf("(^|_)%s_.*iteration_times.*\\.csv$", m), full.names = TRUE)
-      for (f in fs) {
-        d <- tryCatch(read.csv(f), error = function(e) NULL)
-        if (is.null(d) || !("Time_Seconds" %in% names(d))) next
-        recs[[length(recs) + 1]] <- data.frame(
-          SampleType = st, Method = unname(method_mapping[m]),
-          Design = if ("Design" %in% names(d)) as.character(d$Design) else NA_character_,
-          Time_Seconds = as.numeric(d$Time_Seconds), stringsAsFactors = FALSE
-        )
-      }
-    }
-  }
-  if (!length(recs)) { cat("No timing files found.\n"); return(invisible(NULL)) }
-  combined_times <- do.call(rbind, recs); rownames(combined_times) <- NULL
-  save(combined_times, file = file.path(out_dir, "results_TIMES.RData"))
-  write.csv(combined_times, file = file.path(out_dir, "results_TIMES.csv"), row.names = FALSE)
-  cat(sprintf("Bound %d timing datapoints across %d methods -> %s\n",
-              nrow(combined_times), length(unique(combined_times$Method)),
-              file.path(out_dir, "results_TIMES.RData")))
-}
-
 for (sample_type in sample_types) {
   cat(sprintf("\n===== Retrieving estimates for %s =====\n", sample_type))
   for (method in run_methods) retrieveEst(method)
 }
 combine()
-combine_times()

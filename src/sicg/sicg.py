@@ -1,41 +1,247 @@
+import os
+import sys
+import warnings
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from secrets import randbits
+
+import numpy as np
+import pandas as pd
 import torch
 import torch.optim as optim
-import torch.nn.functional as F
-import pandas as pd
-import numpy as np
-from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
-import warnings
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.neighbors import NearestNeighbors
-import sys
-import os
+
 warnings.filterwarnings("ignore", message=".*Attempting to run cuBLAS.*")
-warnings.filterwarnings("ignore", category=ConvergenceWarning)
 warnings.filterwarnings("ignore", message=".*'pin_memory' argument is set as true but not supported on MPS.*")
 
-from .data_transformer import DataTransformer, ImputationDataset
-from .networks import Generator, Discriminator
-from .utils import gumbel_activation, gradient_penalty, recon_loss, moment_matching_loss, PCA
+from .data_transformer import DataTransformer
+from .networks import BatchedDiscriminator, BatchedGenerator, Discriminator, Generator
 from .swag import SWAG
+from .utils import gradient_penalty, gumbel_activation, recon_loss
+
+
+def _detect_cgroup_cpus():
+    v2 = Path("/sys/fs/cgroup/cpu.max")
+    if v2.is_file():
+        try:
+            parts = v2.read_text(encoding="utf-8").strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q, p = int(parts[0]), int(parts[1])
+                if q > 0 and p > 0:
+                    return max(1, q // p)
+        except (OSError, ValueError):
+            pass
+    q_f = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    p_f = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if q_f.is_file() and p_f.is_file():
+        try:
+            q = int(q_f.read_text(encoding="utf-8").strip())
+            p = int(p_f.read_text(encoding="utf-8").strip())
+            if q > 0 and p > 0:
+                return max(1, q // p)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def resolve_cpu_workers(m: int, n_jobs=None, reserve: int = 2) -> int:
+    host_logical = os.cpu_count() or 1
+    try:
+        import psutil
+        host_physical = psutil.cpu_count(logical=False) or torch.get_num_threads()
+    except ImportError:
+        host_physical = min(host_logical, max(1, torch.get_num_threads()))
+
+    external_caps = []
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))
+            if 0 < aff < host_logical:
+                external_caps.append(aff)
+        except OSError:
+            pass
+    cg = _detect_cgroup_cpus()
+    if cg is not None:
+        external_caps.append(cg)
+    for var in ("SLURM_CPUS_PER_TASK", "PBS_NP", "NSLOTS", "LSB_DJOB_NUMPROC", "NCPUS"):
+        val = os.environ.get(var, "").strip()
+        if val.isdigit() and int(val) > 0:
+            external_caps.append(int(val))
+
+    constrained = len(external_caps) > 0
+    avail = min([host_physical, *external_caps]) if constrained else host_physical
+
+    if n_jobs is None:
+        env_jobs = os.environ.get("SICG_NUM_WORKERS", "").strip()
+        if env_jobs:
+            try:
+                n_jobs = int(env_jobs)
+            except ValueError:
+                n_jobs = None
+
+    if n_jobs is not None:
+        target = int(n_jobs) if int(n_jobs) > 0 else (avail + 1 + int(n_jobs))
+    else:
+        target = avail if constrained else (avail - int(reserve))
+
+    return max(1, min(int(m), int(target)))
+
+
+def _build_step_batches(pool: torch.Tensor, n_batches: int, bs: int, device: torch.device) -> torch.Tensor:
+    # Matches DataLoader(shuffle=True, drop_last=True): no replacement within an epoch.
+    if pool.ndim == 1:
+        n_val = int(pool.shape[0])
+        bpe = max(1, n_val // bs)
+        usable = bpe * bs
+        n_ep = (n_batches + bpe - 1) // bpe
+        scores = torch.rand((n_ep, n_val), device=device)
+        perms = scores.argsort(dim=-1)[:, :usable].reshape(-1)[: n_batches * bs]
+        return pool[perms].reshape(n_batches, bs).contiguous()
+
+    m_cnt, n_val = int(pool.shape[0]), int(pool.shape[1])
+    bpe = max(1, n_val // bs)
+    usable = bpe * bs
+    n_ep = (n_batches + bpe - 1) // bpe
+    scores = torch.rand((m_cnt, n_ep, n_val), device=device)
+    perms = scores.argsort(dim=-1)[:, :, :usable].reshape(m_cnt, -1)[:, : n_batches * bs]
+    gathered = torch.gather(pool, 1, perms)
+    return gathered.reshape(m_cnt, n_batches, bs).permute(1, 0, 2).contiguous()
+
+
+def _make_adam(params, lr, betas, weight_decay, device_type):
+    if device_type == "cuda":
+        try:
+            return optim.Adam(params, lr=lr, betas=betas, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return optim.Adam(params, lr=lr, betas=betas, weight_decay=weight_decay)
+
+
+def _cpu_bootstrap_worker(payload):
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
+    device = torch.device("cpu")
+    config = payload["config"]
+    p1_dim = int(payload["p1_dim"])
+    p2_dim = int(payload["p2_dim"])
+    cond_dim = int(payload["cond_dim"])
+    layout = payload["layout"]
+
+    O_p2 = torch.from_numpy(payload["O_p2"])
+    X_p2 = torch.from_numpy(payload["X_p2"])
+
+    cfg = config["train"]
+    total_steps = int(cfg["epochs"])
+    loss_cfg = cfg["loss"]
+    d_steps = int(loss_cfg["discriminator_steps"])
+    lambda_gp = float(loss_cfg["lambda_gp"])
+    alpha_mse = float(loss_cfg["loss_mse"])
+    tau = float(loss_cfg["tau"])
+    noise_dim = int(config["model"]["generator"]["noise_dim"])
+
+    tc = cfg["Adam"]
+    lr_g = float(tc["lr_g"])
+    lr_d = float(tc["lr_d"])
+    betas_g = tuple(tc["betas_g"])
+    betas_d = tuple(tc["betas_d"])
+    wd = float(tc["weight_decay"])
+
+    n_val = int(X_p2.shape[0])
+    pack = int(config["model"]["discriminator"]["pack"])
+    bs = min(int(cfg["batch_size"]), n_val)
+    if pack > 1 and bs >= pack:
+        bs -= bs % pack
+
+    batches_per_step = d_steps + 1
+    total_batches = total_steps * batches_per_step
+
+    results = []
+    for slot, local_boot_idx, seed in payload["tasks"]:
+        torch.manual_seed(int(seed))
+        t_idx = torch.from_numpy(local_boot_idx).long()
+        all_batches = _build_step_batches(t_idx, total_batches, bs, device)
+
+        G = Generator(config, p1_dim, p2_dim, cond_dim)
+        D = Discriminator(config, p1_dim, p2_dim, cond_dim)
+        opt_G = optim.Adam(G.parameters(), lr=lr_g, betas=betas_g, weight_decay=wd)
+        opt_D = optim.Adam(D.parameters(), lr=lr_d, betas=betas_d, weight_decay=wd)
+        d_params = tuple(D.parameters())
+
+        G.train()
+        D.train()
+
+        b_cursor = 0
+        for _ in range(total_steps):
+            for p in d_params:
+                p.requires_grad_(True)
+            for _ in range(d_steps):
+                idx = all_batches[b_cursor]
+                b_cursor += 1
+                O = O_p2[idx]
+                X = X_p2[idx]
+
+                opt_D.zero_grad(set_to_none=True)
+                with torch.no_grad():
+                    z = torch.randn((bs, noise_dim), device=device)
+                    fake_raw = G.forward_obs(z, O)
+                    fake_act = gumbel_activation(fake_raw, layout, tau, hard=False)
+                    fake_d = torch.cat([fake_act, O], dim=1)
+                true_d = torch.cat([X, O], dim=1)
+                d_fake, d_real = D(torch.cat([fake_d, true_d], dim=0)).chunk(2, dim=0)
+                d_loss = d_fake.mean() - d_real.mean()
+                if lambda_gp > 0.0:
+                    d_loss = d_loss + gradient_penalty(D, true_d, fake_d, lambda_gp)
+                d_loss.backward()
+                opt_D.step()
+
+            for p in d_params:
+                p.requires_grad_(False)
+            idx_g = all_batches[b_cursor]
+            b_cursor += 1
+            O_g = O_p2[idx_g]
+            X_g = X_p2[idx_g]
+
+            opt_G.zero_grad(set_to_none=True)
+            z_gen = torch.randn((bs, noise_dim), device=device)
+            fake_p2 = G.forward_obs(z_gen, O_g)
+            fake_act = gumbel_activation(fake_p2, layout, tau, hard=False)
+            g_loss = -D(torch.cat([fake_act, O_g], dim=1)).mean()
+            if alpha_mse > 0.0:
+                g_loss = g_loss + recon_loss(fake_p2, X_g, layout=layout, alpha=alpha_mse)
+            g_loss.backward()
+            opt_G.step()
+
+        results.append((int(slot), {k: v.detach().cpu() for k, v in G.state_dict().items()}))
+    return results
+
 
 class SICG:
-    def __init__(self, config, data_info, device=None):
+    def __init__(self, config, data_info, device=None, n_jobs=None):
         self.config = config
         self.data_info = data_info
-        if device:
-            self.device = device
+        if device is not None:
+            self.device = torch.device(device)
         elif torch.cuda.is_available():
             self.device = torch.device('cuda')
         else:
             self.device = torch.device('cpu')
 
+        if self.device.type == 'cuda':
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
+
+        train_cfg = self.config.get('train', {})
+        self.n_jobs = n_jobs if n_jobs is not None else train_cfg.get('n_jobs', None)
+        self.cpu_reserve = int(train_cfg.get('cpu_reserve', 2))
+
         print(f"Active Device: {self.device}")
         self.generators = []
         self.swag_model = None
-        self.confusion_matrices = {}
-        self.proj_groups = []
-        self._pca = PCA(n_components=None, device=self.device)
 
     def fit(self, file_path=None, provided_data=None):
         if provided_data is None:
@@ -47,8 +253,7 @@ class SICG:
         self.df_raw.columns = self.df_raw.columns.str.strip()
 
         p2_check_col = self.data_info['phase2_vars'][0]
-        self.p1_indices = self.df_raw.index[self.df_raw[p2_check_col].isna()].tolist()
-        self.p2_indices = self.df_raw.index[self.df_raw[p2_check_col].notna()].tolist()
+        self.p2_indices = np.flatnonzero(self.df_raw[p2_check_col].notna().to_numpy()).tolist()
         print(f"Phase 2 Training Samples: {len(self.p2_indices)}")
 
         for c in self.data_info.get('num_vars', []):
@@ -59,454 +264,511 @@ class SICG:
                     self.df_raw[c] = pd.factorize(self.df_raw[c])[0]
 
         self.transformer = DataTransformer(self.data_info, self.config)
-
         self.transformer.fit(self.df_raw)
-        self._calculate_confusion_matrices(self.df_raw)
-
+        if self.transformer.dropped_constant_conditions:
+            print(f"Dropped constant conditions: {', '.join(self.transformer.dropped_constant_conditions)}")
         self.df_processed = self.transformer.transform()
 
         p1_raw, p2_raw, cond_raw = self.transformer.get_dims()
-        self.p2_cols, self.layout, self.layout_map = self._analyze_layout(p2_raw, self.data_info)
-        self.p1_cols, layout_p1, _ = self._analyze_layout(p1_raw, self.data_info)
-        self.cond_cols, layout_cond, _ = self._analyze_layout(cond_raw, self.data_info)
-        self.p1_col_map = {c: i for i, c in enumerate(self.p1_cols)}
-
-        p1_width = len(self.p1_cols)
-        layout_cond_shifted = [
-            (start + p1_width, end + p1_width, card)
-            for start, end, card in layout_cond
-        ]
-        self.layout_attrs = layout_p1 + layout_cond_shifted
+        self.p2_cols, self.layout = self._analyze_layout(p2_raw, self.data_info)
+        self.p1_cols, _ = self._analyze_layout(p1_raw, self.data_info)
+        self.cond_cols, _ = self._analyze_layout(cond_raw, self.data_info)
 
         all_final_cols = self.p1_cols + self.p2_cols + self.cond_cols
         missing = [c for c in all_final_cols if c not in self.df_processed.columns]
         if missing:
             print(f"Warning: Columns missing after transform: {missing[:5]}...")
-            for c in missing: self.df_processed[c] = 0.0
+            for c in missing:
+                self.df_processed[c] = 0.0
 
         self.df_processed = self.df_processed[all_final_cols]
 
-        self.p1_dim = len(self.p1_cols)
-        self.p2_dim = len(self.p2_cols)
-        self.cond_dim = len(self.cond_cols)
+        n_total = len(self.df_processed)
+        p1_arr = (
+            self.df_processed[self.p1_cols].to_numpy(dtype=np.float32, copy=True)
+            if self.p1_cols
+            else np.empty((n_total, 0), dtype=np.float32)
+        )
+        cond_arr = (
+            self.df_processed[self.cond_cols].to_numpy(dtype=np.float32, copy=True)
+            if self.cond_cols
+            else np.empty((n_total, 0), dtype=np.float32)
+        )
+        self.O_full_np = np.ascontiguousarray(np.concatenate([p1_arr, cond_arr], axis=1))
+        self.O_p2_np = np.ascontiguousarray(self.O_full_np[self.p2_indices])
+        x_p2_raw = self.df_processed.iloc[self.p2_indices][self.p2_cols].to_numpy(dtype=np.float32, copy=True)
+        self.X_p2_np = np.ascontiguousarray(np.nan_to_num(x_p2_raw))
 
-        self._build_projection_groups()
-
-        df_p1 = self.df_processed.iloc[self.p1_indices].reset_index(drop=True)
-        self.p1_dataset = ImputationDataset(df_p1, self.p1_cols, self.p2_cols, self.cond_cols)
-        df_p2 = self.df_processed.iloc[self.p2_indices].reset_index(drop=True)
-        self.p2_dataset = ImputationDataset(df_p2, self.p1_cols, self.p2_cols, self.cond_cols)
-
-        pca_cols = self.p2_cols + self.p1_cols + self.cond_cols
-        pca_cols = [c for c in pca_cols if c in df_p2.columns]
-
-        self._pca.fit(torch.from_numpy(df_p2[pca_cols].values.astype("float32")))
+        self.O_p2 = torch.from_numpy(self.O_p2_np).to(self.device)
+        self.X_p2 = torch.from_numpy(self.X_p2_np).to(self.device)
 
         self._train_loop()
         return self
 
-    def _calculate_confusion_matrices(self, df):
-        p1_vars = self.data_info['phase1_vars']
-        p2_vars = self.data_info['phase2_vars']
-        cat_vars = set(self.data_info['cat_vars'])
-
-        for p1, p2 in zip(p1_vars, p2_vars):
-            if p1 in cat_vars and p2 in cat_vars:
-                enc_p1 = self.transformer.cat_encoders.get(p1)
-                enc_p2 = self.transformer.cat_encoders.get(p2)
-                if not enc_p1 or not enc_p2: continue
-
-                mask = df[p1].notna() & df[p2].notna()
-                if mask.sum() == 0: continue
-
-                v1_raw = df.loc[mask, p1].apply(DataTransformer._robust_string)
-                v2_raw = df.loc[mask, p2].apply(DataTransformer._robust_string)
-
-                cats_p1 = enc_p1.categories_[0]
-                cats_p2 = enc_p2.categories_[0]
-
-                c1_map = {c: i for i, c in enumerate(cats_p1)}
-                c2_map = {c: i for i, c in enumerate(cats_p2)}
-
-                mat = torch.zeros(len(cats_p2), len(cats_p1), device=self.device)
-
-                for val1, val2 in zip(v1_raw, v2_raw):
-                    if val1 in c1_map and val2 in c2_map:
-                        r = c2_map[val2]
-                        c = c1_map[val1]
-                        mat[r, c] += 1
-
-                row_sums = mat.sum(dim=1, keepdim=True)
-                mat = mat / (row_sums + 1e-8)
-
-                self.confusion_matrices[p2] = mat
-
-    def _build_projection_groups(self):
-        self.proj_groups = []
-        p1_vars = self.data_info['phase1_vars']
-        p2_vars = self.data_info['phase2_vars']
-
-        for info in self.layout_map:
-            base_p2 = info['base_name']
-
-            if base_p2 not in p2_vars: continue
-            try:
-                idx = p2_vars.index(base_p2)
-                base_p1 = p1_vars[idx]
-            except ValueError:
-                continue
-
-            if base_p1 not in self.transformer.cat_encoders: continue
-            enc_p1 = self.transformer.cat_encoders[base_p1]
-            p1_sub_cols = [f"{base_p1}_{c}" for c in enc_p1.categories_[0]]
-            indices = [self.p1_col_map[c] for c in p1_sub_cols if c in self.p1_col_map]
-
-            if not indices: continue
-            p1_start = min(indices)
-            p1_end = max(indices) + 1
-
-            group = {
-                'base_name': base_p2,
-                'p2_range': info['range'],
-                'p1_range': (p1_start, p1_end),
-                'card': info['card'],
-                'matrix': self.confusion_matrices.get(base_p2)
-            }
-            if group['matrix'] is not None:
-                self.proj_groups.append(group)
-
-    def _get_batch(self, data_iter, dataloader):
-        try:
-            return next(data_iter), data_iter
-        except StopIteration:
-            data_iter = iter(dataloader)
-            return next(data_iter), data_iter
+    def _effective_batch_size(self, n_val: int) -> int:
+        pack = int(self.config['model']['discriminator']['pack'])
+        bs = min(int(self.config['train']['batch_size']), n_val)
+        if pack > 1 and bs >= pack:
+            bs -= bs % pack
+        return bs
 
     def _train_loop(self):
-        cfg = self.config['train']
-        total_steps = cfg['epochs']
+        self.generators = []
+        self.swag_model = None
+
         mi_approx = self.config['sample']['mi_approx']
-        num_models = self.config['sample']['m'] if mi_approx == 'BOOTSTRAP' else 1
-        loss_cfg = self.config['train']['loss']
-        noise_dim = self.config['model']['generator']['noise_dim']
+        num_models = int(self.config['sample']['m']) if mi_approx == 'BOOTSTRAP' else 1
 
-        for k in range(num_models):
-            print(f"\nTraining Model {k + 1}/{num_models} ({mi_approx})")
-            dl_p1 = self._get_dataloader("p1", is_bootstrap=(mi_approx == 'BOOTSTRAP'))
-            iter_p1 = iter(dl_p1)
-            dl_p2 = self._get_dataloader("p2", is_bootstrap=(mi_approx == 'BOOTSTRAP'))
-            iter_p2 = iter(dl_p2)
+        if mi_approx == 'BOOTSTRAP' and num_models > 1:
+            if self.device.type == 'cuda':
+                print(f"\nTraining {num_models} Bootstrap Models (batched on {self.device})...")
+                self._train_bootstrap_batched(num_models)
+            elif self.device.type == 'cpu':
+                n_workers = resolve_cpu_workers(
+                    num_models, n_jobs=self.n_jobs, reserve=self.cpu_reserve
+                )
+                if n_workers >= 2:
+                    dist = [len(c) for c in np.array_split(np.arange(num_models), n_workers)]
+                    print(
+                        f"\nTraining {num_models} Bootstrap Models on CPU "
+                        f"({n_workers} workers, split={dist})...",
+                        flush=True,
+                    )
+                    self._train_bootstrap_cpu_mp(num_models, n_workers)
+                else:
+                    print(f"\nTraining {num_models} Bootstrap Models (batched on {self.device})...")
+                    self._train_bootstrap_batched(num_models)
+            else:
+                print(f"\nTraining {num_models} Bootstrap Models (batched on {self.device})...")
+                self._train_bootstrap_batched(num_models)
+        else:
+            for k in range(num_models):
+                self._train_single_model(model_idx=k, num_models=num_models, is_bootstrap=(mi_approx == 'BOOTSTRAP'))
 
-            G, D = self._init_model_pair()
-            opt_G, opt_D = self._init_optimizers(G, D)
+    def _train_single_model(self, model_idx=0, num_models=1, is_bootstrap=False):
+        cfg = self.config['train']
+        total_steps = int(cfg['epochs'])
+        mi_approx = self.config['sample']['mi_approx']
+        loss_cfg = cfg['loss']
+        d_steps = int(loss_cfg['discriminator_steps'])
+        lambda_gp = float(loss_cfg['lambda_gp'])
+        alpha_mse = float(loss_cfg['loss_mse'])
+        tau = float(loss_cfg['tau'])
+        noise_dim = int(self.config['model']['generator']['noise_dim'])
 
-            current_swag = None
+        print(f"\nTraining Model {model_idx + 1}/{num_models} ({mi_approx})")
+        n_val = int(self.X_p2.shape[0])
+        bs = self._effective_batch_size(n_val)
+        if is_bootstrap:
+            idx_np = np.random.choice(n_val, size=n_val, replace=True)
+            pool = torch.from_numpy(idx_np).long().to(self.device)
+        else:
+            pool = torch.arange(n_val, dtype=torch.long, device=self.device)
+
+        G, D = self._init_model_pair()
+        opt_G, opt_D = self._init_optimizers(G, D)
+        d_params = tuple(D.parameters())
+
+        current_swag = None
+        if mi_approx == 'SWAG':
+            current_swag = SWAG(G, max_num_models=50, var_clamp=1e-30).to(self.device)
+            swag_start = int(total_steps * 0.5)
+            scheduler_G = optim.lr_scheduler.CosineAnnealingLR(
+                opt_G, T_max=swag_start, eta_min=cfg['SGD']['lr_g'] * 0.25
+            )
+            scheduler_D = optim.lr_scheduler.CosineAnnealingLR(
+                opt_D, T_max=swag_start, eta_min=cfg['SGD']['lr_d'] * 0.25
+            )
+
+        G.train()
+        D.train()
+
+        batches_per_step = d_steps + 1
+        all_batches = _build_step_batches(pool, total_steps * batches_per_step, bs, self.device)
+        show_pbar = sys.stderr.isatty()
+        log_interval = max(1, min(100, total_steps // 10)) if show_pbar else 0
+        pbar = tqdm(range(1, total_steps + 1), desc=f"Model {model_idx + 1}", colour='black', disable=not show_pbar)
+
+        b_cursor = 0
+        for step in pbar:
+            for p in d_params:
+                p.requires_grad_(True)
+            for _ in range(d_steps):
+                idx = all_batches[b_cursor]
+                b_cursor += 1
+                O = self.O_p2[idx]
+                X = self.X_p2[idx]
+
+                opt_D.zero_grad(set_to_none=True)
+                with torch.no_grad():
+                    z = torch.randn((bs, noise_dim), device=self.device)
+                    fake_raw = G.forward_obs(z, O)
+                    fake_act = gumbel_activation(fake_raw, self.layout, tau, hard=False)
+                    fake_d = torch.cat([fake_act, O], dim=1)
+                true_d = torch.cat([X, O], dim=1)
+                d_fake, d_real = D(torch.cat([fake_d, true_d], dim=0)).chunk(2, dim=0)
+                d_loss = d_fake.mean() - d_real.mean()
+                if lambda_gp > 0.0:
+                    d_loss = d_loss + gradient_penalty(D, true_d, fake_d, lambda_gp)
+                d_loss.backward()
+                opt_D.step()
+
+            for p in d_params:
+                p.requires_grad_(False)
+            idx_g = all_batches[b_cursor]
+            b_cursor += 1
+            O_g = self.O_p2[idx_g]
+            X_g = self.X_p2[idx_g]
+
+            opt_G.zero_grad(set_to_none=True)
+            z_gen = torch.randn((bs, noise_dim), device=self.device)
+            fake_p2 = G.forward_obs(z_gen, O_g)
+            fake_act = gumbel_activation(fake_p2, self.layout, tau, hard=False)
+            g_adv = -D(torch.cat([fake_act, O_g], dim=1)).mean()
+            if alpha_mse > 0.0:
+                loss_recon = recon_loss(fake_p2, X_g, layout=self.layout, alpha=alpha_mse)
+                g_loss = g_adv + loss_recon
+            else:
+                loss_recon = None
+                g_loss = g_adv
+
+            g_loss.backward()
             if mi_approx == 'SWAG':
-                current_swag = SWAG(G, max_num_models=50, var_clamp=1e-30).to(self.device)
-                swag_start = int(total_steps * 0.5)
-                scheduler_G = optim.lr_scheduler.CosineAnnealingLR(opt_G, T_max=swag_start,
-                                                                   eta_min=cfg['SGD']['lr_g'] * 0.25)
-                scheduler_D = optim.lr_scheduler.CosineAnnealingLR(opt_D, T_max=swag_start,
-                                                                   eta_min=cfg['SGD']['lr_d'] * 0.25)
-            G.train()
-            D.train()
+                torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
+            opt_G.step()
 
-            pbar = tqdm(range(1, total_steps + 1), desc=f"Model {k + 1}", colour='black')
-            for step in pbar:
-                for _ in range(loss_cfg['discriminator_steps']):
-                    batch, iter_p2 = self._get_batch(iter_p2, dl_p2)
-                    A = batch['A'].to(self.device, non_blocking=True)
-                    X = batch['X'].to(self.device, non_blocking=True)
-                    C = batch['C'].to(self.device, non_blocking=True)
+            if log_interval and (step % log_interval == 0 or step == total_steps):
+                pbar.set_postfix({
+                    'D_Loss': f"{d_loss.item():.4f}",
+                    'G_Adv': f"{g_adv.item():.4f}",
+                    'Recon': f"{(loss_recon.item() if loss_recon is not None else 0.0):.4f}",
+                })
 
-                    opt_D.zero_grad()
-                    z = torch.randn(A.size(0), noise_dim, device=self.device)
-                    fake_raw = G(z, A, C)
-                    fake_act = gumbel_activation(fake_raw, self.layout, loss_cfg['tau'], loss_cfg['hard_gumbel'])
-                    fake_d = torch.cat([fake_act, A, C], dim=1)
-                    true_d = torch.cat([X, A, C], dim=1)
-                    d_fake, _ = D(fake_d)
-                    d_real, _ = D(true_d)
-                    d_loss = d_fake.mean() - d_real.mean()
-                    if loss_cfg['lambda_gp'] > 0:
-                        d_loss += gradient_penalty(D, true_d, fake_d, loss_cfg['lambda_gp'])
+            if mi_approx == 'SWAG':
+                if step < swag_start:
+                    scheduler_G.step()
+                    scheduler_D.step()
+                elif (step - swag_start) % 50 == 0:
+                    current_swag.collect_model(G)
+
+        for p in d_params:
+            p.requires_grad_(True)
+        if mi_approx == 'SWAG':
+            self.swag_model = current_swag
+        self.generators.append(G)
+
+    def _train_bootstrap_batched(self, num_models: int):
+        cfg = self.config['train']
+        total_steps = int(cfg['epochs'])
+        loss_cfg = cfg['loss']
+        d_steps = int(loss_cfg['discriminator_steps'])
+        lambda_gp = float(loss_cfg['lambda_gp'])
+        alpha_mse = float(loss_cfg['loss_mse'])
+        tau = float(loss_cfg['tau'])
+        noise_dim = int(self.config['model']['generator']['noise_dim'])
+
+        n_val = int(self.X_p2.shape[0])
+        bs = self._effective_batch_size(n_val)
+        M = int(num_models)
+
+        p1_dim, p2_dim, cond_dim = len(self.p1_cols), len(self.p2_cols), len(self.cond_cols)
+        G_list = [Generator(self.config, p1_dim, p2_dim, cond_dim).to(self.device) for _ in range(M)]
+        D_list = [Discriminator(self.config, p1_dim, p2_dim, cond_dim).to(self.device) for _ in range(M)]
+
+        batched_G = BatchedGenerator(G_list).to(self.device)
+        batched_D = BatchedDiscriminator(D_list).to(self.device)
+        batched_G.train()
+        batched_D.train()
+
+        tc = cfg['Adam']
+        opt_G = _make_adam(
+            batched_G.parameters(),
+            lr=float(tc['lr_g']),
+            betas=tuple(tc['betas_g']),
+            weight_decay=float(tc['weight_decay']),
+            device_type=self.device.type,
+        )
+        opt_D = _make_adam(
+            batched_D.parameters(),
+            lr=float(tc['lr_d']),
+            betas=tuple(tc['betas_d']),
+            weight_decay=float(tc['weight_decay']),
+            device_type=self.device.type,
+        )
+        d_params = tuple(batched_D.parameters())
+
+        boot_idx_np = np.stack(
+            [np.random.choice(n_val, size=n_val, replace=True) for _ in range(M)],
+            axis=0,
+        )
+        t_idx_pool = torch.from_numpy(boot_idx_np).long().to(self.device)
+
+        batches_per_step = d_steps + 1
+        chunk_steps = 500
+        done_steps = 0
+        while done_steps < total_steps:
+            cur_steps = min(chunk_steps, total_steps - done_steps)
+            chunk_batches = _build_step_batches(
+                t_idx_pool, cur_steps * batches_per_step, bs, self.device
+            )
+            b_cursor = 0
+            for _ in range(cur_steps):
+                for p in d_params:
+                    p.requires_grad_(True)
+                for _ in range(d_steps):
+                    idx = chunk_batches[b_cursor]
+                    b_cursor += 1
+                    flat_idx = idx.reshape(-1)
+                    O = self.O_p2[flat_idx].reshape(M, bs, -1)
+                    X = self.X_p2[flat_idx].reshape(M, bs, -1)
+
+                    opt_D.zero_grad(set_to_none=True)
+                    with torch.no_grad():
+                        z = torch.randn((M, bs, noise_dim), device=self.device)
+                        fake_raw = batched_G.forward_obs(z, O)
+                        fake_act = gumbel_activation(fake_raw, self.layout, tau, hard=False)
+                        fake_d = torch.cat([fake_act, O], dim=-1)
+                    true_d = torch.cat([X, O], dim=-1)
+                    d_fake, d_real = batched_D(torch.cat([fake_d, true_d], dim=1)).chunk(2, dim=1)
+                    d_loss = (d_fake.mean(dim=(1, 2)) - d_real.mean(dim=(1, 2))).sum()
+                    if lambda_gp > 0.0:
+                        d_loss = d_loss + gradient_penalty(batched_D, true_d, fake_d, lambda_gp)
                     d_loss.backward()
                     opt_D.step()
 
-                opt_G.zero_grad()
-                batch_p2, iter_p2 = self._get_batch(iter_p2, dl_p2)
+                for p in d_params:
+                    p.requires_grad_(False)
+                idx_g = chunk_batches[b_cursor]
+                b_cursor += 1
+                flat_g = idx_g.reshape(-1)
+                O_g = self.O_p2[flat_g].reshape(M, bs, -1)
+                X_g = self.X_p2[flat_g].reshape(M, bs, -1)
 
-                A_p2 = batch_p2['A'].to(self.device, non_blocking=True)
-                X_p2 = batch_p2['X'].to(self.device, non_blocking=True)
-                C_p2 = batch_p2['C'].to(self.device, non_blocking=True)
-
-                is_semi = self.config['model']['semi_supervised']
-
-                if is_semi:
-                    batch_p1, iter_p1 = self._get_batch(iter_p1, dl_p1)
-                    half_size = A_p2.size(0) // 2
-
-                    A_p2 = A_p2[:half_size]
-                    X_p2 = X_p2[:half_size]
-                    C_p2 = C_p2[:half_size]
-
-                    A_p1 = batch_p1['A'][:half_size].to(self.device, non_blocking=True)
-                    C_p1 = batch_p1['C'][:half_size].to(self.device, non_blocking=True)
-
-                    A_gen = torch.cat([A_p2, A_p1], dim=0)
-                    C_gen = torch.cat([C_p2, C_p1], dim=0)
-                else:
-                    half_size = A_p2.size(0)
-                    A_gen = A_p2
-                    C_gen = C_p2
-
-                z_gen = torch.randn(A_gen.size(0), noise_dim, device=self.device)
-                fake_all = G(z_gen, A_gen, C_gen)
-
-                fake_p2 = fake_all[:half_size]
-                loss_p2 = recon_loss(fake_p2, X_p2, mode='p2', layout=self.layout,
-                                     alpha=loss_cfg['loss_mse'], beta=loss_cfg['loss_ce'])
-
-                if is_semi:
-                    fake_p1 = fake_all[half_size:]
-                    loss_p1 = recon_loss(fake_p1, A_p1, mode='p1', proj_groups=self.proj_groups,
-                                         alpha=loss_cfg['loss_mse'], beta=loss_cfg['loss_ce'])
-                    g_loss_recon = 0.5 * (loss_p2 + loss_p1)
-                else:
-                    g_loss_recon = loss_p2
-
-                fake_all_act = gumbel_activation(fake_all, self.layout, loss_cfg['tau'], loss_cfg['hard_gumbel'])
-                fake_d = torch.cat([fake_all_act, A_gen, C_gen], dim=1)
-
-                g_adv, info_fake = D(fake_d)
-                g_adv = -g_adv.mean()
-                g_loss = g_adv + g_loss_recon
-
-                fake_d2 = fake_d[:half_size]
-
-                if loss_cfg['loss_mml'] > 0:
-                    loss_marg = loss_cfg['loss_mml'] * moment_matching_loss(
-                        self._pca(torch.cat([X_p2, A_p2, C_p2], dim=1)),
-                        self._pca(fake_d2))
-                    g_loss += loss_marg
-
-                if loss_cfg['loss_info'] > 0:
-                    true_d2 = torch.cat([X_p2, A_p2, C_p2], dim=1)
-                    _, info_true2 = D(true_d2)
-                    if is_semi:
-                        _, info_fake2 = D(fake_d2)
-                    else:
-                        info_fake2 = info_fake
-                    loss_info = loss_cfg['loss_info'] * moment_matching_loss(info_true2, info_fake2)
-                    g_loss += loss_info
-
+                opt_G.zero_grad(set_to_none=True)
+                z_gen = torch.randn((M, bs, noise_dim), device=self.device)
+                fake_p2 = batched_G.forward_obs(z_gen, O_g)
+                fake_act = gumbel_activation(fake_p2, self.layout, tau, hard=False)
+                g_loss = -batched_D(torch.cat([fake_act, O_g], dim=-1)).mean(dim=(1, 2)).sum()
+                if alpha_mse > 0.0:
+                    g_loss = g_loss + recon_loss(fake_p2, X_g, layout=self.layout, alpha=alpha_mse)
                 g_loss.backward()
-                if mi_approx == 'SWAG': torch.nn.utils.clip_grad_norm_(G.parameters(), 1.0)
                 opt_G.step()
-                logs = {
-                    'D_Loss': f"{d_loss.item():.4f}",
-                    'G_Adv': f"{g_adv.item():.4f}",
-                    'Recon': f"{loss_p2.item():.4f}"
-                }
-                if loss_cfg['loss_mml'] > 0:
-                    logs['Moment'] = f"{loss_marg.item():.4f}"
-                if loss_cfg['loss_info'] > 0:
-                    logs['Info'] = f"{loss_info.item():.4f}"
 
-                pbar.set_postfix(logs)
+            done_steps += cur_steps
 
-                if mi_approx == 'SWAG':
-                    if step < swag_start:
-                        scheduler_G.step();
-                        scheduler_D.step()
-                    elif (step - swag_start) % 50 == 0:
-                        current_swag.collect_model(G)
+        batched_G.unpack_to(G_list, num_batches_tracked=total_steps * batches_per_step)
+        self.generators.extend(G_list)
 
-            if mi_approx == 'SWAG': self.swag_model = current_swag
-            self.generators.append(G)
+    def _train_bootstrap_cpu_mp(self, num_models: int, n_workers: int):
+        M = int(num_models)
+        n_val = int(self.X_p2_np.shape[0])
+
+        base_payload = {
+            "config": self.config,
+            "p1_dim": len(self.p1_cols),
+            "p2_dim": len(self.p2_cols),
+            "cond_dim": len(self.cond_cols),
+            "layout": list(self.layout),
+            "O_p2": self.O_p2_np,
+            "X_p2": self.X_p2_np,
+        }
+
+        seed_children = np.random.SeedSequence(randbits(128)).spawn(M)
+        slot_seeds = [int(child.generate_state(1, dtype=np.uint64)[0] & 0x7FFFFFFF) for child in seed_children]
+        all_tasks = [
+            (slot, np.random.choice(n_val, size=n_val, replace=True), slot_seeds[slot])
+            for slot in range(M)
+        ]
+        chunks = [c.tolist() for c in np.array_split(np.arange(M), n_workers) if len(c) > 0]
+        worker_payloads = [
+            {**base_payload, "tasks": [all_tasks[idx] for idx in chunk]}
+            for chunk in chunks
+        ]
+
+        try:
+            with ProcessPoolExecutor(max_workers=len(worker_payloads)) as ex:
+                parts = list(ex.map(_cpu_bootstrap_worker, worker_payloads))
+        except (RuntimeError, PermissionError, OSError) as exc:
+            print(f"CPU multiprocessing unavailable ({exc}); falling back to batched CPU training.")
+            self._train_bootstrap_batched(M)
+            return
+
+        state_by_slot = {}
+        for part in parts:
+            for slot, sd in part:
+                state_by_slot[slot] = sd
+
+        p1_dim, p2_dim, cond_dim = len(self.p1_cols), len(self.p2_cols), len(self.cond_cols)
+        models = []
+        for slot in range(M):
+            g_net = Generator(self.config, p1_dim, p2_dim, cond_dim).to(self.device)
+            g_net.load_state_dict(state_by_slot[slot])
+            models.append(g_net)
+        self.generators.extend(models)
+
+    def _draw_swag_generator(self):
+        G = self.swag_model.sample(scale=0.5, cov=True)
+        # SWAG samples weights only, so recompute BatchNorm statistics; momentum=None gives a plain average.
+        for mod in G.modules():
+            if isinstance(mod, torch.nn.BatchNorm1d):
+                mod.reset_running_stats()
+                mod.momentum = None
+        G.train()
+        with torch.no_grad():
+            z = torch.randn((self.O_p2.shape[0], G.noise_dim), device=self.device)
+            G.forward_obs(z, self.O_p2)
+        G.eval()
+        return G
+
+    def _fill_missing_df(self, gen_array, miss_labels, imp_id: int):
+        decoded_p2 = self.transformer.inverse_transform_p2(
+            gen_array, self.p2_cols, self.data_info['phase2_vars']
+        )
+        df_f = self.df_raw.copy()
+        for c, vals in decoded_p2.items():
+            if c not in df_f.columns:
+                continue
+            col_series = pd.Series(vals, index=miss_labels)
+            try:
+                col_series = col_series.astype(df_f[c].dtype)
+            except (ValueError, TypeError):
+                pass
+            df_f.loc[miss_labels, c] = df_f.loc[miss_labels, c].fillna(col_series)
+        df_f['imp_id'] = imp_id
+        return df_f
 
     def impute(self, m=None, save_path=None):
-        m = m if m is not None else self.config['sample'].get('m', 5)
-        print(f"Generating {m} Imputations...")
+        m = int(m) if m is not None else int(self.config['sample'].get('m', 5))
+        print(f"Generating {m} Imputations...", flush=True)
         all_imputed_dfs = []
         mi_approx = self.config['sample']['mi_approx']
+        noise_dim = int(self.config['model']['generator']['noise_dim'])
+        tau = float(self.config['train']['loss']['tau'])
 
-        full_dataset = ImputationDataset(self.df_processed, self.p1_cols, self.p2_cols, self.cond_cols)
-        full_loader = DataLoader(full_dataset, batch_size=self.config['train']['batch_size'], shuffle=False,
-                                 num_workers=0, pin_memory=True)
-        pbar = tqdm(total=m, desc="Imputation Rounds", colour='black')
-        for i in range(m):
-            if mi_approx == 'BOOTSTRAP':
-                curr = self.generators[i]
-                curr.eval()
-            elif mi_approx == 'SWAG' and self.swag_model:
-                curr = self.swag_model.sample(scale=1.0, cov=True)
-                curr.eval()
-            elif mi_approx == 'DROPOUT':
-                curr = self.generators[0];
-                curr.eval()
-                for mod in curr.modules():
-                    if isinstance(mod, torch.nn.Dropout): mod.train()
+        p2_present = [c for c in self.data_info['phase2_vars'] if c in self.df_raw.columns]
+        miss_mask = (
+            self.df_raw[p2_present].isna().any(axis=1).to_numpy()
+            if p2_present
+            else np.zeros(len(self.df_raw), dtype=bool)
+        )
+        miss_rows = np.flatnonzero(miss_mask)
+        miss_labels = self.df_raw.index[miss_rows]
+        n_miss = len(miss_rows)
+
+        if n_miss == 0:
+            for i in range(m):
+                df_f = self.df_raw.copy()
+                df_f['imp_id'] = i + 1
+                all_imputed_dfs.append(df_f)
+        else:
+            O_miss = torch.from_numpy(np.ascontiguousarray(self.O_full_np[miss_rows])).to(self.device)
+            default_eval_bs = 4096 if self.device.type == 'cuda' else 2048
+            eval_bs = int(self.config['sample'].get('eval_batch_size', default_eval_bs))
+
+            if mi_approx == 'BOOTSTRAP' and len(self.generators) >= m and m > 1:
+                batched_G = BatchedGenerator(self.generators[:m]).to(self.device)
+                batched_G.eval()
+                chunk_bs = min(eval_bs, 2048 if self.device.type == 'cuda' else 512)
+                chunks = []
+                with torch.no_grad():
+                    for start in range(0, n_miss, chunk_bs):
+                        end = min(start + chunk_bs, n_miss)
+                        bsz = end - start
+                        O_b = O_miss[start:end].unsqueeze(0).expand(m, bsz, -1)
+                        z = torch.randn((m, bsz, noise_dim), device=self.device)
+                        fake_raw = batched_G.forward_obs(z, O_b)
+                        fake_act = gumbel_activation(fake_raw, self.layout, tau, hard=True)
+                        chunks.append(fake_act.cpu().numpy())
+                full_gen_all = np.concatenate(chunks, axis=1)
+                for i in range(m):
+                    all_imputed_dfs.append(self._fill_missing_df(full_gen_all[i], miss_labels, i + 1))
             else:
-                curr = self.generators[0]
-                curr.eval()
-
-            imputed_rows = []
-            with torch.no_grad():
-                for batch in full_loader:
-                    A = batch['A'].to(self.device, non_blocking=True)
-                    C = batch['C'].to(self.device, non_blocking=True)
-                    z = torch.randn(A.size(0), self.config['model']['generator']['noise_dim'], device=self.device)
-                    fake_raw = curr(z, A, C)
-                    fake_act = gumbel_activation(fake_raw, self.layout, 0.2, True)
-                    imputed_rows.append(fake_act.cpu().numpy())
-
-            full_gen = np.concatenate(imputed_rows, axis=0)
-            df_gen = pd.DataFrame(full_gen, columns=self.p2_cols, index=self.df_processed.index)
-            temp = self.df_processed.copy();
-            temp[self.p2_cols] = df_gen[self.p2_cols]
-            df_denorm = self.transformer.inverse_transform(temp)
-            df_f = self.df_raw.copy()
-
-            for col in df_denorm.columns:
-                if col in df_f.columns:
-                    df_denorm[col] = df_denorm[col].astype(df_f[col].dtype)
-
-            for c in self.data_info['phase2_vars']:
-                if self.config["sample"]["pmm"]:
-                    obs_idx = df_f[df_f[c].notna()].index;
-                    miss_idx = df_f[df_f[c].isna()].index
-                    if c in self.data_info['num_vars']:
-                        y_obs = df_f.loc[obs_idx, c].values
-                        yhat_obs = df_denorm.loc[obs_idx, c].values
-                        yhat_miss = df_denorm.loc[miss_idx, c].values
-                        imputed_series = pd.Series(
-                            self.pmm(yhat_obs, yhat_miss, y_obs, k=self.config["sample"]["donors"]).flatten(),
-                            index=miss_idx)
-                        df_f.loc[miss_idx, c] = imputed_series
+                show_pbar = sys.stderr.isatty()
+                pbar = tqdm(total=m, desc="Imputation Rounds", colour='black', disable=not show_pbar)
+                for i in range(m):
+                    if mi_approx == 'BOOTSTRAP':
+                        curr = self.generators[i]
+                        curr.eval()
+                    elif mi_approx == 'SWAG' and self.swag_model:
+                        curr = self._draw_swag_generator()
+                    elif mi_approx == 'DROPOUT':
+                        curr = self.generators[0]
+                        curr.eval()
+                        for mod in curr.modules():
+                            if isinstance(mod, torch.nn.Dropout):
+                                mod.train()
                     else:
-                        df_f[c] = df_f[c].fillna(df_denorm[c])
-                else:
-                    df_f[c] = df_f[c].fillna(df_denorm[c])
+                        curr = self.generators[0]
+                        curr.eval()
 
-            df_f['imp_id'] = i + 1
-            all_imputed_dfs.append(df_f)
-            pbar.update(1)
-        pbar.close()
+                    imputed_chunks = []
+                    with torch.no_grad():
+                        for start in range(0, n_miss, eval_bs):
+                            end = min(start + eval_bs, n_miss)
+                            O_b = O_miss[start:end]
+                            z = torch.randn((end - start, noise_dim), device=self.device)
+                            fake_raw = curr.forward_obs(z, O_b)
+                            fake_act = gumbel_activation(fake_raw, self.layout, tau, hard=True)
+                            imputed_chunks.append(fake_act.cpu().numpy())
+
+                    full_gen = np.concatenate(imputed_chunks, axis=0)
+                    all_imputed_dfs.append(self._fill_missing_df(full_gen, miss_labels, i + 1))
+                    pbar.update(1)
+                pbar.close()
+
         if save_path:
             final_df = pd.concat(all_imputed_dfs, ignore_index=True)
             final_df.to_parquet(save_path, index=False)
             print(f"Saved stacked imputations to: {save_path}")
-            return all_imputed_dfs
-        else:
-            return all_imputed_dfs
-
-    def pmm(self, yhat_obs, yhat_miss, y_obs, k=5):
-        d = np.array(yhat_obs).reshape(-1, 1)
-        t = np.array(yhat_miss).reshape(-1, 1)
-        v = np.array(y_obs).reshape(-1, 1)
-        nbrs = NearestNeighbors(n_neighbors=k, algorithm='kd_tree').fit(d)
-        _, neighbor_indices = nbrs.kneighbors(t)
-        rand_cols = np.random.randint(0, k, size=neighbor_indices.shape[0])
-        final_indices = neighbor_indices[np.arange(neighbor_indices.shape[0]), rand_cols]
-        return v[final_indices]
-
-    def _get_dataloader(self, Set, is_bootstrap):
-        if Set == "p2":
-            n = len(self.p2_dataset)
-            # Cap batch at phase-2 size so small validated subsets still yield >=1 batch under drop_last.
-            bs = min(self.config['train']['batch_size'], n)
-            if is_bootstrap:
-                boot_idx = np.random.choice(np.arange(n), size=n, replace=True)
-                p2_subset = Subset(self.p2_dataset, boot_idx)
-                return DataLoader(p2_subset, batch_size=bs, shuffle=True,
-                                  drop_last=True, num_workers=0, pin_memory=True)
-            else:
-                return DataLoader(self.p2_dataset, batch_size=bs, shuffle=True,
-                                  drop_last=True, num_workers=0, pin_memory=True)
-        if Set == "p1":
-            n = len(self.p1_dataset)
-            bs = min(self.config['train']['batch_size'], n)
-            if is_bootstrap:
-                boot_idx = np.random.choice(np.arange(n), size=n, replace=True)
-                return DataLoader(Subset(self.p1_dataset, boot_idx), batch_size=bs,
-                                  shuffle=True, drop_last=True, num_workers=0, pin_memory=True)
-            else:
-                return DataLoader(self.p1_dataset, batch_size=bs, drop_last=True,
-                                  shuffle=True, num_workers=0, pin_memory=True)
+        return all_imputed_dfs
 
     def _init_model_pair(self):
         G = Generator(self.config, len(self.p1_cols), len(self.p2_cols), len(self.cond_cols)).to(self.device)
         D = Discriminator(self.config, len(self.p1_cols), len(self.p2_cols), len(self.cond_cols)).to(self.device)
         return G, D
 
-    def _init_optimizers(self, G, D, B=None):
+    def _init_optimizers(self, G, D):
         tc = self.config['train']['SGD'] if self.config['sample']['mi_approx'] == "SWAG" else self.config['train']['Adam']
         if self.config['sample']['mi_approx'] == 'SWAG':
             opt_G = optim.SGD(G.parameters(), lr=tc['lr_g'], momentum=tc['momentum_g'], weight_decay=tc['weight_decay'])
             opt_D = optim.SGD(D.parameters(), lr=tc['lr_d'], momentum=tc['momentum_d'], weight_decay=tc['weight_decay'])
             return opt_G, opt_D
-        else:
-            opt_G = optim.Adam(G.parameters(), lr=tc['lr_g'], betas=tuple(tc['betas_g']),
-                               weight_decay=tc['weight_decay'])
-            opt_D = optim.Adam(D.parameters(), lr=tc['lr_d'], betas=tuple(tc['betas_d']),
-                               weight_decay=tc['weight_decay'])
-            return opt_G, opt_D
+        opt_G = _make_adam(
+            G.parameters(), lr=tc['lr_g'], betas=tuple(tc['betas_g']),
+            weight_decay=tc['weight_decay'], device_type=self.device.type,
+        )
+        opt_D = _make_adam(
+            D.parameters(), lr=tc['lr_d'], betas=tuple(tc['betas_d']),
+            weight_decay=tc['weight_decay'], device_type=self.device.type,
+        )
+        return opt_G, opt_D
 
     def _analyze_layout(self, cols_to_process, data_info):
         var_groups = {}
         remaining = []
 
         for col in cols_to_process:
-            matched = False
-            if "_mode_" in col:
-                base_name = col.split("_mode_")[0]
-                if base_name in data_info['num_vars']:
-                    group_key = f"{base_name}_mode"
-                    if group_key not in var_groups: var_groups[group_key] = []
-                    var_groups[group_key].append(col)
-                    matched = True
-
-            if not matched and "_" in col:
-                potential_bases = [b for b in data_info['cat_vars'] if col.startswith(f"{b}_")]
-                if potential_bases:
-                    best_base = max(potential_bases, key=len)
-                    if best_base not in var_groups: var_groups[best_base] = []
-                    var_groups[best_base].append(col)
-                    matched = True
-
-            if not matched:
+            potential_bases = [b for b in data_info['cat_vars'] if col.startswith(f"{b}_")]
+            if potential_bases:
+                var_groups.setdefault(max(potential_bases, key=len), []).append(col)
+            else:
                 remaining.append(col)
 
-        sorted_cols = []
-        layout = []
-        meta_map = []
-        curr = 0
+        sorted_cols = list(remaining)
+        # Cardinality 0 marks the numeric block.
+        layout = [(0, len(remaining), 0)] if remaining else []
+        curr = len(remaining)
 
-        if remaining:
-            sorted_cols.extend(remaining)
-            w = len(remaining)
-            layout.append((curr, curr + w, 0))
-            curr += w
-
+        by_card = {}
         for base_key in sorted(var_groups.keys()):
-            cols = var_groups[base_key]
-            if "_mode" in base_key:
-                cols = sorted(cols, key=lambda x: int(x.split('_')[-1]))
-            else:
-                cols = sorted(cols)
+            cols = sorted(var_groups[base_key])
+            by_card.setdefault(len(cols), []).append(cols)
 
-            w = len(cols)
-            sorted_cols.extend(cols)
-            layout.append((curr, curr + w, w))
+        for card in sorted(by_card.keys()):
+            group_start = curr
+            for cols in by_card[card]:
+                sorted_cols.extend(cols)
+                curr += card
+            layout.append((group_start, curr, card))
 
-            if base_key in data_info['cat_vars']:
-                meta_map.append({
-                    'base_name': base_key,
-                    'range': (curr, curr + w),
-                    'card': w,
-                    'cols': cols
-                })
-            curr += w
-
-        return sorted_cols, layout, meta_map
+        return sorted_cols, layout
