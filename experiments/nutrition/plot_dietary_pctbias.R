@@ -138,5 +138,5 @@ p <- ggplot(gd, aes(x = method, colour = design)) +
     plot.margin = margin(6, 10, 6, 8)
   )
 
-ggsave(OUT_PDF, p, width = 9.6, height = 5.15, device = grDevices::cairo_pdf)
+ggsave(OUT_PDF, p, width = 8.2, height = 4.9, device = grDevices::cairo_pdf)
 cat("Written:", OUT_PDF, "\n")

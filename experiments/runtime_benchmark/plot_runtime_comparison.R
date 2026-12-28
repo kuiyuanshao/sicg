@@ -150,14 +150,14 @@ method_labels <- as.expression(lapply(method_levels, function(label) {
 p <- ggplot() +
   geom_rect(
     data = band_df,
-    aes(xmin = 1, xmax = 110000, ymin = ymin, ymax = ymax),
+    aes(xmin = 1, xmax = 400000, ymin = ymin, ymax = ymax),
     fill = "#EEF4F8", colour = NA
   ) +
   geom_hline(yintercept = div_y, colour = "#ECEFF3", linewidth = 0.3) +
   geom_vline(xintercept = c(60, 3600), linetype = "dotted", colour = "#9CA3AF", linewidth = 0.4) +
   geom_text(
     data = ref_labs, aes(x = x, y = 6.60, label = lab),
-    family = "serif", fontface = "italic", size = 2.65, colour = "#6B7280",
+    family = "serif", fontface = "italic", size = 2.75, colour = "#6B7280",
     hjust = -0.10, vjust = 1
   ) +
   geom_rect(
@@ -168,17 +168,17 @@ p <- ggplot() +
   geom_text(
     data = bars_df,
     aes(x = lab_x, y = y_center, label = sec_lab, fontface = lab_face, colour = I(lab_col)),
-    hjust = 0, family = "serif", size = 2.60
+    hjust = 0, family = "serif", size = 2.75
   ) +
   geom_text(
     data = notes_df,
     aes(x = note_x, y = note_y, label = note),
-    hjust = 0, family = "serif", fontface = "italic", size = 2.60, colour = "#6B7280"
+    hjust = 0, family = "serif", fontface = "italic", size = 2.75, colour = "#6B7280"
   ) +
   scale_fill_manual(name = NULL, values = bar_pal, drop = FALSE) +
   facet_wrap(~ setting, nrow = 1, labeller = label_parsed) +
   scale_x_log10(
-    limits = c(1, 110000),
+    limits = c(1, 400000),
     breaks = c(1, 10, 100, 1000, 10000),
     labels = c("1", "10", "100", "1,000", "10,000"),
     expand = expansion(mult = c(0, 0.01))
@@ -202,9 +202,9 @@ p <- ggplot() +
     axis.ticks = element_line(colour = "#374151", linewidth = 0.4),
     panel.spacing.x = unit(1.15, "lines"),
     strip.background = element_blank(),
-    strip.text = element_text(colour = "#000000", size = 10.0, hjust = 0, margin = margin(t = 2, b = 6)),
+    strip.text = element_text(colour = "#000000", size = 9.0, hjust = 0, margin = margin(t = 2, b = 6)),
     axis.text.y = element_text(size = 9.4, colour = "#000000"),
-    axis.text.x = element_text(size = 9.0, colour = "#000000", margin = margin(t = 4)),
+    axis.text.x = element_text(size = 8.0, colour = "#000000", margin = margin(t = 4)),
     axis.title.x = element_text(size = 10.0, colour = "#000000", margin = margin(t = 6)),
     legend.position = "top",
     legend.direction = "horizontal",
@@ -215,7 +215,7 @@ p <- ggplot() +
     plot.margin = margin(4, 8, 4, 6)
   )
 
-ggsave(OUT_PDF, p, width = 9.6, height = 4.15, device = grDevices::cairo_pdf)
-ggsave(OUT_PNG, p, width = 9.6, height = 4.15, dpi = 220)
+ggsave(OUT_PDF, p, width = 7.2, height = 4.0, device = grDevices::cairo_pdf)
+ggsave(OUT_PNG, p, width = 7.2, height = 4.0, dpi = 220)
 
 cat("Rendered grouped horizontal bar runtime figure:", OUT_PDF, "and", OUT_PNG, "\n")

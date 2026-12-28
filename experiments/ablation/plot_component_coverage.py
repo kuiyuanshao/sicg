@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -7,7 +8,7 @@ from matplotlib.patches import Patch
 
 ROOT = Path(__file__).resolve().parent
 SIM_DIR = ROOT / "simulations"
-TEX_FIG = Path(r"F:\sicg-tex\figures\component_coverage.pdf")
+TEX_FIG = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(r"F:\sicg-tex\figures\component_coverage.pdf")
 
 ab = pd.read_csv(SIM_DIR / "results_SICG_SUMMARY.csv")
 bm_sum = pd.read_csv(SIM_DIR / "results_SICG_BM_SUMMARY.csv")
@@ -71,10 +72,10 @@ COL_TEXT = "#111827"
 COL_REF  = "#2C3E50"
 
 fig, (ax_a, ax_b) = plt.subplots(
-    1, 2, figsize=(11.8, 4.65),
-    gridspec_kw={"width_ratios": [1.28, 1.0], "wspace": 0.34},
+    2, 1, figsize=(6.9, 6.3),
+    gridspec_kw={"height_ratios": [1.0, 1.45], "hspace": 0.38},
 )
-fig.subplots_adjust(left=0.062, right=0.968, top=0.815, bottom=0.155)
+fig.subplots_adjust(left=0.135, right=0.975, top=0.895, bottom=0.075)
 
 x = np.arange(len(BLOCKS_A)) * 1.12
 n_m = len(METHODS_A)
@@ -93,10 +94,10 @@ for j, (m_key, m_lab, col) in enumerate(METHODS_A):
     for k, (bar, v) in enumerate(zip(bars, vals)):
         cx = bar.get_x() + bar.get_width() / 2.0
         # Offsets keep labels clear of the 0.95 line and of each other.
-        if k == 1 and m_key == "UNPACK":
+        if (k, m_key) in {(0, "PACK"), (1, "UNPACK"), (1, "DROPOUT"), (1, "SWAG")}:
             y_txt, va_txt, txt_col = v - 0.032, "top", "white"
-        elif k == 1 and m_key == "DROPOUT":
-            y_txt, va_txt, txt_col = v - 0.032, "top", "white"
+        elif k == 1 and m_key == "PACK_SINGLE":
+            y_txt, va_txt, txt_col = v - 0.032, "top", COL_TEXT
         elif k == 2 and m_key == "UNPACK":
             cx -= 0.025
             y_txt, va_txt, txt_col = v + 0.016, "bottom", COL_TEXT
@@ -104,7 +105,7 @@ for j, (m_key, m_lab, col) in enumerate(METHODS_A):
             cx += 0.025
             y_txt, va_txt, txt_col = v + 0.016, "bottom", COL_TEXT
         elif k == 2 and m_key == "DROPOUT":
-            cx -= 0.015
+            cx += 0.005
             y_txt, va_txt, txt_col = v + 0.016, "bottom", COL_TEXT
         elif k == 2 and m_key == "SWAG":
             cx += 0.025
@@ -123,7 +124,7 @@ for j, (m_key, m_lab, col) in enumerate(METHODS_A):
             f"{v:.3f}",
             ha="center",
             va=va_txt,
-            fontsize=7.3 if not is_focal else 7.6,
+            fontsize=7.8,
             fontweight="bold" if is_focal else "normal",
             color=txt_col,
             zorder=5,
@@ -135,14 +136,14 @@ ax_a.set_ylim(0.0, 1.09)
 ax_a.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
 ax_a.set_yticklabels(["0.0", "0.2", "0.4", "0.6", "0.8", "1.0"], fontsize=9.0, color=COL_TEXT)
 ax_a.set_ylabel("Empirical 95% CI coverage", fontsize=9.6, color=COL_TEXT, labelpad=6)
-ax_a.set_title("(a) Coverage in survival SampleE (SRS, $m = 5$)", fontsize=10.4, fontweight="bold", loc="left", pad=12, color=COL_TEXT)
+ax_a.set_title("(a) Coverage in survival SampleE (SRS, $m = 5$)", fontsize=9.6, fontweight="bold", loc="left", pad=8, color=COL_TEXT)
 ax_a.spines["top"].set_visible(False)
 ax_a.spines["right"].set_visible(False)
 ax_a.tick_params(axis="x", length=3.5, width=0.75, color=COL_REF)
 ax_a.tick_params(axis="y", length=3.5, width=0.75, color=COL_REF)
 
 y_groups = np.arange(len(ROWS_B))[::-1] * 1.15
-bar_h = 0.27
+bar_h = 0.33
 sub_offs = [bar_h, 0.0, -bar_h]
 
 ax_b.set_xscale("log")
@@ -174,7 +175,7 @@ for j, (m_key, m_lab, col) in enumerate(METHODS_B):
             txt,
             ha=ha,
             va="center",
-            fontsize=7.8 if not is_focal else 8.1,
+            fontsize=7.8,
             fontweight="bold" if is_focal else "normal",
             color=COL_TEXT,
             zorder=5,
@@ -187,7 +188,7 @@ ax_b.set_xticks([0.5, 1, 2, 5, 10, 20, 50, 100])
 ax_b.set_xticklabels(["0.5×", "1×", "2×", "5×", "10×", "20×", "50×", "100×"], fontsize=8.6, color=COL_TEXT)
 ax_b.set_ylim(y_groups[-1] - 0.62, y_groups[0] + 0.62)
 ax_b.set_xlabel(r"Median multiple of packed single-fit $B$ ($\log_{10}$ scale)", fontsize=9.4, color=COL_TEXT, labelpad=6)
-ax_b.set_title("(b) Between-imputation variance $B$ vs packed single fit", fontsize=10.4, fontweight="bold", loc="left", pad=12, color=COL_TEXT)
+ax_b.set_title("(b) Between-imputation variance $B$ vs packed single fit", fontsize=9.6, fontweight="bold", loc="left", pad=8, color=COL_TEXT)
 ax_b.spines["top"].set_visible(False)
 ax_b.spines["right"].set_visible(False)
 ax_b.tick_params(axis="x", length=3.5, width=0.75, color=COL_REF)
@@ -197,10 +198,10 @@ handles = [Patch(facecolor=col, edgecolor="none", label=lab) for _, lab, col in 
 fig.legend(
     handles=handles,
     loc="upper center",
-    bbox_to_anchor=(0.515, 0.975),
+    bbox_to_anchor=(0.515, 0.992),
     ncol=5,
     frameon=False,
-    fontsize=9.2,
+    fontsize=8.8,
     handlelength=1.4,
     handleheight=0.85,
     handletextpad=0.45,

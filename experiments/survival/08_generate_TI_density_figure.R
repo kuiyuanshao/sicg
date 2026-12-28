@@ -122,7 +122,7 @@ p <- ggplot(pdat_in, aes(x = value, colour = series, linetype = series, linewidt
   scale_x_continuous(breaks = seq(0, 24, by = 6), limits = c(0, 24), expand = expansion(mult = c(0.01, 0.01))) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.06))) +
   labs(x = "Survival time (months)", y = "Density") +
-  theme_classic(base_size = 10.5, base_family = "Times") +
+  theme_classic(base_size = 10.5, base_family = "serif") +
   theme(
     panel.grid.minor = element_blank(),
     panel.grid.major.y = element_line(colour = "#E5E7EB", linewidth = 0.35),
@@ -145,8 +145,6 @@ p <- ggplot(pdat_in, aes(x = value, colour = series, linetype = series, linewidt
     plot.margin = margin(4, 8, 4, 6)
   )
 
-pdf(OUT_PDF, width = 9.2, height = 5.0, family = "Times")
-print(p)
-dev.off()
+ggsave(OUT_PDF, p, width = 7.6, height = 4.6, device = grDevices::cairo_pdf)
 
 cat("Written:", OUT_PDF, "\n")
